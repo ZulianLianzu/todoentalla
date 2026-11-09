@@ -17,7 +17,7 @@ export interface ConfigKiosco {
 
 export const KIOSCO_DEFAULT: ConfigKiosco = {
     activo: false,
-    titulo: 'CuentaClara',
+    titulo: 'TodoenTalla',
     subtitulo: 'Bienvenido a nuestra tienda',
     mensajeBienvenida: 'Toca la pantalla para comenzar',
     logoUrl: undefined,
@@ -159,7 +159,7 @@ export default function Kiosco({ config, onIniciarSesion }: KioscoProps) {
                 )}
 
                 <div className="mt-8 text-center text-xs opacity-60 md:text-sm">
-                    CuentaClara · Sistema de gestión
+                    TodoenTalla · Sistema de gestión
                 </div>
             </div>
         </div>

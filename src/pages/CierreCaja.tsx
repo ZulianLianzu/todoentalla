@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   Wallet,
   TrendingUp,
@@ -13,147 +13,422 @@ import {
   Banknote,
   Save,
   Clock,
+  Store,
+  RefreshCw,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import { Card, Button, Badge, Input, EmptyState } from '@/components/ui';
+import { Card, Button, Badge, Input, EmptyState, Modal } from '@/components/ui';
 import { PageHeader } from '@/layout/PageHeader';
-import { formatCurrency, formatCurrencyWithSymbol } from '@/utils/format';
-import { mockVentas, mockGastos, mockCierres, mockPagosFiados, mockUsuarios, mockPuntosDeVenta } from '@/mockData';
-import type { Venta } from '@/types';
+import { formatCurrency } from '@/utils/format';
+import { db, stockTotalProducto } from '@/db';
+import type { Venta, Gasto, CierreCaja as Cierre, PagoFiado } from '@/db';
+import { usePDV } from '@/contexts/PuntoDeVentaContext';
+import { cargarPreferencias, type Preferencias, PREFERENCIAS_DEFAULT } from '@/utils/preferencias';
+import { toast } from '@/utils/toast';
+import { registrarLog } from '@/utils/logger';
+import { sonidos } from '@/utils/sonidos';
+import { estaCajaCerrada, reabrirCaja, obtenerEstadoCaja, cerrarCaja } from '@/utils/estadoCaja';
+import { guardarArchivo, compartirArchivo } from '@/utils/descargas';
+import { reporteCierreCaja } from '@/utils/reportePDF';
 
-const DENOMINACIONES = [
-  { valor: 20000, label: '$20,000' },
-  { valor: 10000, label: '$10,000' },
-  { valor: 5000, label: '$5,000' },
-  { valor: 2000, label: '$2,000' },
-  { valor: 1000, label: '$1,000' },
-  { valor: 500, label: '$500' },
-  { valor: 200, label: '$200' },
-  { valor: 100, label: '$100' },
-  { valor: 50, label: '$50' },
-  { valor: 20, label: '$20' },
-  { valor: 10, label: '$10' },
+const BILLETES = [
+  { valor: 20000, label: '$20,000', nuevo: true },
+  { valor: 10000, label: '$10,000', nuevo: true },
+  { valor: 5000, label: '$5,000', nuevo: true },
+  { valor: 2000, label: '$2,000', nuevo: true },
+  { valor: 1000, label: '$1,000', nuevo: false },
+  { valor: 500, label: '$500', nuevo: false },
+  { valor: 200, label: '$200', nuevo: false },
+  { valor: 100, label: '$100', nuevo: false },
+  { valor: 50, label: '$50', nuevo: false },
+  { valor: 20, label: '$20', nuevo: false },
+  { valor: 10, label: '$10', nuevo: false },
+  { valor: 5, label: '$5', nuevo: false },
+];
+
+const MONEDAS = [
   { valor: 5, label: '$5' },
+  { valor: 3, label: '$3' },
+  { valor: 2, label: '$2' },
   { valor: 1, label: '$1' },
 ];
 
 export function CierreCaja() {
-  const hoy = '2026-11-03';
-  const [denominaciones, setDenominaciones] = useState<Record<number, string>>(
-    Object.fromEntries(DENOMINACIONES.map((d) => [d.valor, '']))
-  );
-  const [fondoInicial, setFondoInicial] = useState('1000');
-  const [retiros, setRetiros] = useState('0');
-  const [cierreGuardado, setCierreGuardado] = useState(false);
+  const { pdvActivo, modoTodos } = usePDV();
 
-  const pdv = mockPuntosDeVenta[0];
+  const [ventas, setVentas] = useState<Venta[]>([]);
+  const [gastos, setGastos] = useState<Gasto[]>([]);
+  const [pagosFiadosHoy, setPagosFiadosHoy] = useState<PagoFiado[]>([]);
+  const [cierresAnteriores, setCierresAnteriores] = useState<Cierre[]>([]);
+  const [cargando, setCargando] = useState(true);
 
-  // Ventas de hoy
-  const ventasHoy = useMemo(
-    () =>
-      mockVentas.filter(
-        (v) => v.estado === 'completada' && v.fecha.startsWith(hoy)
-      ),
-    [hoy]
-  );
+  const [denominaciones, setDenominaciones] = useState<Record<number, string>>({});
+  const [fondoInicial, setFondoInicial] = useState('');
+  const [retiros, setRetiros] = useState('');
+  const [notas, setNotas] = useState('');
 
-  const totalVentas = ventasHoy.reduce((s, v) => s + v.total, 0);
-  const totalGanancia = ventasHoy.reduce((s, v) => {
-    const costo = v.items.reduce((c, item) => {
-      const prod = mockProductos.find((p) => p.id === item.productoId);
-      return c + (prod?.precioCompra ?? 0) * item.cantidad;
+  const [mostrarMonedas, setMostrarMonedas] = useState(false);
+  const [mostrarBilletesBajos, setMostrarBilletesBajos] = useState(false);
+
+  const [cajaCerrada, setCajaCerrada] = useState(false);
+  const [modalReapertura, setModalReapertura] = useState(false);
+  const [motivoReapertura, setMotivoReapertura] = useState('');
+  const [mostrarModalCierre, setMostrarModalCierre] = useState(false);
+
+  const [generando, setGenerando] = useState<'pdf' | 'compartir' | null>(null);
+  const [prefs, setPrefs] = useState<Preferencias>(PREFERENCIAS_DEFAULT);
+  const [cierreGuardadoId, setCierreGuardadoId] = useState<number | null>(null);
+
+  // ===== CARGA DE DATOS =====
+  const cargarDatos = async () => {
+    if (!pdvActivo?.id) {
+      setCargando(false);
+      return;
+    }
+    setCargando(true);
+    try {
+      const inicioHoy = new Date();
+      inicioHoy.setHours(0, 0, 0, 0);
+      const finHoy = new Date(inicioHoy);
+      finHoy.setDate(finHoy.getDate() + 1);
+
+      const [todasVentas, todosGastos, todosPagos, todosCierres] = await Promise.all([
+        db.ventas.where('puntoDeVentaId').equals(pdvActivo.id).toArray(),
+        db.gastos.where('puntoDeVentaId').equals(pdvActivo.id).toArray(),
+        db.pagosFiados.where('puntoDeVentaId').equals(pdvActivo.id).toArray(),
+        db.cierres.where('puntoDeVentaId').equals(pdvActivo.id).toArray(),
+      ]);
+
+      const ventasHoy = todasVentas.filter((v) => {
+        const f = new Date(v.fecha);
+        return v.estado === 'completada' && f >= inicioHoy && f < finHoy;
+      });
+
+      const gastosHoy = todosGastos.filter((g) => {
+        const f = new Date(g.fecha);
+        return f >= inicioHoy && f < finHoy;
+      });
+
+      const pagosHoy = todosPagos.filter((p) => {
+        const f = new Date(p.fecha);
+        return f >= inicioHoy && f < finHoy;
+      });
+
+      setVentas(ventasHoy);
+      setGastos(gastosHoy);
+      setPagosFiadosHoy(pagosHoy);
+
+      todosCierres.sort(
+        (a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime()
+      );
+      setCierresAnteriores(todosCierres.slice(0, 5));
+    } catch (e: any) {
+      console.error('[cierre] Error cargando:', e);
+      toast.error('Error al cargar datos');
+    } finally {
+      setCargando(false);
+    }
+  };
+
+  useEffect(() => {
+    cargarDatos();
+    cargarPreferencias().then(setPrefs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdvActivo?.id]);
+
+  // ===== VERIFICAR ESTADO CAJA =====
+  useEffect(() => {
+    setCajaCerrada(pdvActivo?.id ? estaCajaCerrada(pdvActivo.id) : false);
+  }, [pdvActivo?.id]);
+
+  // ===== CÁLCULOS =====
+  const resumen = useMemo(() => {
+    const totalVentas = ventas.reduce((s, v) => s + v.total, 0);
+    const cantidadVentas = ventas.length;
+
+    const ganancia = ventas.reduce((s, v) => {
+      const items = v.items ?? [];
+      return (
+        s +
+        items.reduce((si, it) => {
+          return si + (it.precioUnitario - (it.precioCompra ?? 0)) * it.cantidad;
+        }, 0)
+      );
     }, 0);
-    return s + v.total - costo - v.impuesto;
-  }, 0);
-  const totalGastos = mockGastos
-    .filter((g) => g.fecha === hoy)
-    .reduce((s, g) => s + g.monto, 0);
-  const totalFiados = ventasHoy
-    .filter((v) => v.esFiado)
-    .reduce((s, v) => s + v.total, 0);
-  const pagosFiadosHoy = mockPagosFiados
-    .filter((p) => p.fecha === hoy)
-    .reduce((s, p) => s + p.monto, 0);
 
-  // Ventas en efectivo
-  const ventasEfectivo = ventasHoy
-    .filter((v) => v.metodosPago.some((p) => p.metodo === 'efectivo'))
-    .reduce((s, v) => {
-      const efectivo = v.metodosPago
-        .filter((p) => p.metodo === 'efectivo')
-        .reduce((sum, p) => sum + p.monto, 0);
-      return s + efectivo;
-    }, 0);
+    const totalGastos = gastos.reduce((s, g) => s + g.monto, 0);
+    const totalFiadosOtorgados = ventas
+      .filter((v) => v.esFiado)
+      .reduce((s, v) => s + v.total, 0);
 
-  // Desglose por vendedor
-  const porVendedor = useMemo(() => {
-    const grupos: Record<string, { nombre: string; ventas: number; cantidad: number }> = {};
-    ventasHoy.forEach((v) => {
-      if (!grupos[v.vendedorId]) {
-        grupos[v.vendedorId] = { nombre: v.vendedorNombre, ventas: 0, cantidad: 0 };
-      }
-      grupos[v.vendedorId].ventas += v.total;
-      grupos[v.vendedorId].cantidad += 1;
-    });
-    return Object.values(grupos);
-  }, [ventasHoy]);
-
-  // Desglose por metodo de pago
-  const porMetodo = useMemo(() => {
-    const metodos = { efectivo: 0, tarjeta: 0, transferencia: 0 };
-    ventasHoy.forEach((v) => {
-      v.metodosPago.forEach((p) => {
-        metodos[p.metodo] += p.monto;
+    const metodos = { efectivo: 0, tarjeta: 0, transferencia: 0, fiado: 0 };
+    ventas.forEach((v) => {
+      (v.metodosPago ?? []).forEach((p) => {
+        if (p.tipo in metodos) {
+          metodos[p.tipo as keyof typeof metodos] += p.montoEnCUP;
+        }
       });
     });
-    return metodos;
-  }, [ventasHoy]);
 
-  // Arqueo
-  const montoContado = DENOMINACIONES.reduce(
-    (s, d) => s + (parseInt(denominaciones[d.valor]) || 0) * d.valor,
-    0
+    const porVendedor = new Map<
+      string,
+      { nombre: string; ventas: number; cantidad: number; comision: number }
+    >();
+    ventas.forEach((v) => {
+      const key = v.vendedorNombre;
+      if (!porVendedor.has(key)) {
+        porVendedor.set(key, { nombre: key, ventas: 0, cantidad: 0, comision: 0 });
+      }
+      const entry = porVendedor.get(key)!;
+      entry.ventas += v.total;
+      entry.cantidad += 1;
+      entry.comision += v.comisionVendedor ?? 0;
+    });
+
+    return {
+      totalVentas,
+      cantidadVentas,
+      ganancia,
+      totalGastos,
+      totalFiadosOtorgados,
+      metodos,
+      vendedores: Array.from(porVendedor.values()).sort((a, b) => b.ventas - a.ventas),
+    };
+  }, [ventas, gastos]);
+
+  const pagosFiadosEfectivo = useMemo(
+    () =>
+      pagosFiadosHoy
+        .filter((p) => p.metodoPago === 'efectivo')
+        .reduce((s, p) => s + p.montoEnCUP, 0),
+    [pagosFiadosHoy]
   );
-  const fondoInicialNum = parseInt(fondoInicial) || 0;
-  const retirosNum = parseInt(retiros) || 0;
-  const efectivoEsperado = fondoInicialNum + ventasEfectivo - retirosNum + pagosFiadosHoy;
-  const diferencia = montoContado - efectivoEsperado;
 
+  const totalContado = useMemo(() => {
+    const deBilletes = BILLETES.reduce((s, b) => {
+      const cant = parseInt(denominaciones[b.valor] || '0');
+      return s + (isNaN(cant) ? 0 : b.valor * cant);
+    }, 0);
+    const deMonedas = MONEDAS.reduce((s, m) => {
+      const cant = parseInt(denominaciones[m.valor] || '0');
+      return s + (isNaN(cant) ? 0 : m.valor * cant);
+    }, 0);
+    return deBilletes + deMonedas;
+  }, [denominaciones]);
+
+  const totalPiezas = useMemo(() => {
+    return [...BILLETES, ...MONEDAS].reduce((s, d) => {
+      const cant = parseInt(denominaciones[d.valor] || '0');
+      return s + (isNaN(cant) ? 0 : cant);
+    }, 0);
+  }, [denominaciones]);
+
+  const arqueo = useMemo(() => {
+    const fondo = parseFloat(fondoInicial) || 0;
+    const ret = parseFloat(retiros) || 0;
+
+    const efectivoEsperado =
+      fondo +
+      resumen.metodos.efectivo +
+      pagosFiadosEfectivo -
+      resumen.totalGastos -
+      ret -
+      resumen.totalFiadosOtorgados;
+
+    const diferencia = totalContado - efectivoEsperado;
+
+    return { fondo, retiros: ret, efectivoEsperado, totalContado, diferencia };
+  }, [fondoInicial, retiros, totalContado, resumen, pagosFiadosEfectivo]);
+
+  // ===== HANDLERS =====
   const handleDenominacionChange = (valor: number, cantidad: string) => {
-    setDenominaciones((prev) => ({ ...prev, [valor]: cantidad }));
+    const limpio = cantidad.replace(/\D/g, '').slice(0, 4);
+    setDenominaciones((prev) => ({ ...prev, [valor]: limpio }));
   };
 
-  const guardarCierre = () => {
-    setCierreGuardado(true);
-    setTimeout(() => setCierreGuardado(false), 3000);
+  const limpiarArqueo = () => {
+    setDenominaciones({});
+    setFondoInicial('');
+    setRetiros('');
+    setNotas('');
+    sonidos.quitar();
   };
 
-  const cierresAnteriores = mockCierres.slice(0, 5);
+  const confirmarCierre = async () => {
+    if (!pdvActivo?.id) return;
+    try {
+      const cierreId = await db.cierres.add({
+        fecha: new Date(),
+        totalVentas: resumen.totalVentas,
+        cantidadVentas: resumen.cantidadVentas,
+        montoReal: totalContado,
+        diferencia: arqueo.diferencia,
+        notas: notas.trim(),
+        realizadoPor: prefs.pinMaestro ? 'Admin' : 'Cajero', // placeholder
+        ventasPorVendedor: resumen.vendedores.map((v) => ({
+          vendedor: v.nombre,
+          total: v.ventas,
+        })),
+        desgloseMetodosPago: resumen.metodos,
+        puntoDeVentaId: pdvActivo.id,
+        puntoDeVentaNombre: pdvActivo.nombre,
+      });
 
+      await registrarLog('gasto_creado', `Cierre de caja guardado`, {
+        detalles: `Diferencia: $${arqueo.diferencia.toFixed(2)} · Ventas: $${resumen.totalVentas.toFixed(2)}`,
+      });
+
+      // Marcar caja como cerrada
+      cerrarCaja(pdvActivo.id, 'Cajero', notas.trim() || undefined);
+
+      sonidos.exito();
+      toast.ok(
+        'Cierre guardado',
+        `Diferencia: $${arqueo.diferencia.toFixed(2)} CUP`
+      );
+
+      setCierreGuardadoId(cierreId);
+      setMostrarModalCierre(false);
+      setCajaCerrada(true);
+
+      // Recargar cierres
+      await cargarDatos();
+      limpiarArqueo();
+    } catch (e: any) {
+      console.error('[cierre] Error guardando:', e);
+      toast.error('Error al guardar', e?.message);
+    }
+  };
+
+  // ===== PDF Y COMPARTIR =====
+  const generarPDF = async (compartir: boolean) => {
+    if (!pdvActivo) return;
+    setGenerando(compartir ? 'compartir' : 'pdf');
+    try {
+      const desglosePorMetodo = [
+        { metodo: 'Efectivo', monto: resumen.metodos.efectivo },
+        { metodo: 'Transferencia', monto: resumen.metodos.transferencia },
+        { metodo: 'Tarjeta', monto: resumen.metodos.tarjeta },
+        { metodo: 'Fiado', monto: resumen.metodos.fiado },
+      ].filter((d) => d.monto > 0);
+
+      const blob = await reporteCierreCaja(
+        {
+          nombre: pdvActivo.nombre.replace(/^[^\s]+\s/, ''),
+          direccion: pdvActivo.direccion,
+          telefono: pdvActivo.telefono,
+          logoUrl: prefs.kiosco.logoUrl,
+          usuarioNombre: 'Administrador',
+        },
+        {
+          fecha: new Date().toLocaleDateString('es-ES', {
+            day: '2-digit',
+            month: 'long',
+            year: 'numeric',
+          }),
+          totalVentas: resumen.totalVentas,
+          cantidadVentas: resumen.cantidadVentas,
+          desglosePorMetodo,
+          gastos: resumen.totalGastos,
+          efectivoEsperado: arqueo.efectivoEsperado,
+          efectivoReal: totalContado > 0 ? totalContado : undefined,
+        }
+      );
+
+      const nombre = `Cierre_${pdvActivo.nombre.replace(/[^a-z0-9]/gi, '_')}_${new Date().toISOString().split('T')[0]}.pdf`;
+
+      const res = compartir
+        ? await compartirArchivo(blob, nombre, 'application/pdf')
+        : await guardarArchivo(blob, nombre, 'application/pdf');
+
+      if (res.ok) {
+        toast.ok(compartir ? 'PDF compartido' : 'PDF descargado', nombre);
+      } else if (!res.mensaje.includes('cancelado')) {
+        toast.error('Error al guardar PDF', res.mensaje);
+      }
+    } catch (e: any) {
+      console.error('[cierre] Error PDF:', e);
+      toast.error('Error al generar PDF', e?.message);
+    } finally {
+      setGenerando(null);
+    }
+  };
+
+  // ===== RENDER: SIN PDV =====
+  if (!pdvActivo) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader
+          title="Cierre de Caja"
+          subtitle="Selecciona un punto de venta"
+          icon={<Wallet className="w-5 h-5" />}
+        />
+        <Card className="mt-4">
+          <div className="flex flex-col items-center justify-center py-16 text-center">
+            <div className="w-16 h-16 rounded-xl bg-slate-800 border border-white/10 flex items-center justify-center mb-4">
+              <Store className="w-8 h-8 text-slate-500" />
+            </div>
+            <h3 className="text-base font-semibold text-slate-100">
+              {modoTodos ? 'Elige un punto de venta específico' : 'Sin punto de venta asignado'}
+            </h3>
+            <p className="text-sm text-slate-400 mt-1 max-w-sm">
+              {modoTodos
+                ? 'Cambia del modo "Todos" a un PDV específico en el sidebar para hacer el cierre.'
+                : 'Contacta al administrador para que te asigne un punto de venta.'}
+            </p>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // ===== RENDER: CARGANDO =====
+  if (cargando) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader
+          title="Cierre de Caja"
+          subtitle={pdvActivo.nombre.replace(/^[^\s]+\s/, '')}
+          icon={<Wallet className="w-5 h-5" />}
+        />
+        <Card className="mt-4">
+          <div className="flex items-center justify-center py-12">
+            <div className="w-8 h-8 animate-spin rounded-full border-2 border-blue-500/30 border-t-blue-500" />
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // ===== RENDER PRINCIPAL =====
   const resumenItems = [
     {
       label: 'Total ventas',
-      value: totalVentas,
+      value: resumen.totalVentas,
       icon: TrendingUp,
       color: 'text-white',
+      sub: `${resumen.cantidadVentas} ventas`,
     },
     {
       label: 'Ganancia',
-      value: totalGanancia,
+      value: resumen.ganancia,
       icon: Wallet,
       color: 'text-emerald-400',
+      sub: 'Real (venta - costo)',
     },
     {
       label: 'Gastos',
-      value: totalGastos,
+      value: resumen.totalGastos,
       icon: Receipt,
       color: 'text-red-400',
+      sub: `${gastos.length} registros`,
     },
     {
       label: 'Fiados',
-      value: totalFiados,
+      value: resumen.totalFiadosOtorgados,
       icon: Users,
       color: 'text-amber-400',
+      sub: 'Otorgados hoy',
     },
   ];
 
@@ -161,19 +436,63 @@ export function CierreCaja() {
     <div className="animate-fade-in">
       <PageHeader
         title="Cierre de Caja"
-        subtitle={`Resumen del día — ${new Date(hoy).toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' })}`}
+        subtitle={`${pdvActivo.nombre.replace(/^[^\s]+\s/, '')} — ${new Date().toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' })}`}
         icon={<Wallet className="w-5 h-5" />}
         actions={
           <>
-            <Button variant="secondary" size="sm" leftIcon={<Download className="w-4 h-4" />}>
+            <Button
+              variant="secondary"
+              size="sm"
+              leftIcon={<Download className="w-4 h-4" />}
+              onClick={() => generarPDF(false)}
+              disabled={generando !== null}
+              loading={generando === 'pdf'}
+            >
               PDF
             </Button>
-            <Button variant="secondary" size="sm" leftIcon={<Share2 className="w-4 h-4" />}>
+            <Button
+              variant="secondary"
+              size="sm"
+              leftIcon={<Share2 className="w-4 h-4" />}
+              onClick={() => generarPDF(true)}
+              disabled={generando !== null}
+              loading={generando === 'compartir'}
+            >
               Compartir
             </Button>
           </>
         }
       />
+
+      {/* Alerta de caja cerrada */}
+      {cajaCerrada && (
+        <div className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-amber-500/20 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5 text-amber-400" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-semibold text-amber-200">
+                Caja cerrada
+              </p>
+              <p className="text-xs text-amber-300/80 mt-0.5">
+                La caja ya fue cerrada. No puedes registrar ventas hasta reabrirla.
+              </p>
+              {(prefs.autoLogoutMinutos === 0) && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="mt-3"
+                  onClick={() => setModalReapertura(true)}
+                  leftIcon={<RefreshCw className="w-4 h-4" />}
+                >
+                  Reabrir caja
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KPIs del día */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-4">
@@ -187,10 +506,15 @@ export function CierreCaja() {
                 </div>
                 <span className="text-xs text-slate-400">{item.label}</span>
               </div>
-              <p className={cn('text-xl font-semibold tabular-nums tracking-tight', item.color)}>
+              <p
+                className={cn(
+                  'text-xl font-semibold tabular-nums tracking-tight',
+                  item.color
+                )}
+              >
                 {formatCurrency(item.value)}
               </p>
-              <p className="text-xs text-slate-500 mt-0.5">CUP</p>
+              <p className="text-xs text-slate-500 mt-0.5">{item.sub}</p>
             </Card>
           );
         })}
@@ -204,32 +528,39 @@ export function CierreCaja() {
             Desglose por vendedor
           </h3>
           <div className="space-y-3">
-            {porVendedor.map((v, i) => (
+            {resumen.vendedores.map((v, i) => (
               <div
                 key={i}
                 className="flex items-center justify-between py-2 border-b border-white/5 last:border-0"
               >
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-full bg-slate-800 border border-white/10 flex items-center justify-center text-xs font-semibold text-slate-300">
-                    {v.nombre.charAt(0)}
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-slate-800 border border-white/10 flex items-center justify-center text-xs font-semibold text-slate-300 shrink-0">
+                    {v.nombre.charAt(0).toUpperCase()}
                   </div>
-                  <div>
-                    <p className="text-sm font-medium text-slate-100">{v.nombre}</p>
-                    <p className="text-xs text-slate-500">{v.cantidad} ventas</p>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-slate-100 truncate">
+                      {v.nombre}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {v.cantidad} venta{v.cantidad !== 1 ? 's' : ''}
+                      {v.comision > 0 && ` · $${v.comision.toFixed(0)} com.`}
+                    </p>
                   </div>
                 </div>
-                <span className="text-sm font-semibold text-white tabular-nums">
+                <span className="text-sm font-semibold text-white tabular-nums shrink-0 ml-2">
                   {formatCurrency(v.ventas)}
                 </span>
               </div>
             ))}
-            {porVendedor.length === 0 && (
-              <p className="text-sm text-slate-500 text-center py-4">No hay ventas hoy</p>
+            {resumen.vendedores.length === 0 && (
+              <p className="text-sm text-slate-500 text-center py-4">
+                No hay ventas hoy
+              </p>
             )}
           </div>
         </Card>
 
-        {/* Desglose por metodo de pago + fiados */}
+        {/* Desglose por método de pago */}
         <Card>
           <h3 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
             <Banknote className="w-4 h-4 text-slate-400" />
@@ -237,12 +568,18 @@ export function CierreCaja() {
           </h3>
           <div className="space-y-3">
             {[
-              { label: 'Efectivo', valor: porMetodo.efectivo, variant: 'info' as const },
-              { label: 'Tarjeta', valor: porMetodo.tarjeta, variant: 'success' as const },
-              { label: 'Transferencia', valor: porMetodo.transferencia, variant: 'warning' as const },
+              { label: 'Efectivo', valor: resumen.metodos.efectivo, variant: 'info' as const },
+              { label: 'Tarjeta', valor: resumen.metodos.tarjeta, variant: 'success' as const },
+              { label: 'Transferencia', valor: resumen.metodos.transferencia, variant: 'warning' as const },
+              { label: 'Fiado', valor: resumen.metodos.fiado, variant: 'danger' as const },
             ].map((m) => (
-              <div key={m.label} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
-                <Badge variant={m.variant} dot>{m.label}</Badge>
+              <div
+                key={m.label}
+                className="flex items-center justify-between py-2 border-b border-white/5 last:border-0"
+              >
+                <Badge variant={m.variant} dot>
+                  {m.label}
+                </Badge>
                 <span className="text-sm font-semibold text-white tabular-nums">
                   {formatCurrency(m.valor)}
                 </span>
@@ -252,10 +589,12 @@ export function CierreCaja() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Users className="w-4 h-4 text-amber-400" />
-                  <span className="text-sm text-slate-300">Pagos de fiados recibidos</span>
+                  <span className="text-sm text-slate-300">
+                    Pagos de fiados recibidos
+                  </span>
                 </div>
                 <span className="text-sm font-semibold text-emerald-400 tabular-nums">
-                  +{formatCurrency(pagosFiadosHoy)}
+                  +{formatCurrency(pagosFiadosEfectivo)}
                 </span>
               </div>
             </div>
@@ -272,121 +611,272 @@ export function CierreCaja() {
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {/* Denominaciones */}
-          <div className="lg:col-span-2">
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {DENOMINACIONES.map((d) => {
-                const cantidad = parseInt(denominaciones[d.valor]) || 0;
-                const subtotal = cantidad * d.valor;
-                return (
-                  <div
-                    key={d.valor}
-                    className="flex items-center gap-2 bg-slate-800/50 border border-white/5 rounded-lg p-2"
-                  >
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs font-medium text-slate-300 tabular-nums">{d.label}</p>
-                      {cantidad > 0 && (
-                        <p className="text-xs text-slate-500 tabular-nums">= {formatCurrency(subtotal)}</p>
-                      )}
+          <div className="lg:col-span-2 space-y-4">
+            {/* Billetes */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+                  Billetes
+                </p>
+                <span className="text-xs text-slate-500">
+                  {BILLETES.reduce(
+                    (s, b) => s + (parseInt(denominaciones[b.valor] || '0') || 0),
+                    0
+                  )}{' '}
+                  pzs
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {BILLETES.slice(0, 4).map((d) => {
+                  const cantidad = parseInt(denominaciones[d.valor] || '0') || 0;
+                  const subtotal = cantidad * d.valor;
+                  return (
+                    <div
+                      key={d.valor}
+                      className="flex items-center gap-2 bg-slate-800/50 border border-white/5 rounded-lg p-2"
+                    >
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-medium text-slate-300 tabular-nums">
+                          {d.label}
+                        </p>
+                        {cantidad > 0 && (
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            = {formatCurrency(subtotal)}
+                          </p>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        value={denominaciones[d.valor] || ''}
+                        onChange={(e) =>
+                          handleDenominacionChange(d.valor, e.target.value)
+                        }
+                        placeholder="0"
+                        className="w-14 h-8 rounded-md bg-slate-900 border border-white/10 text-sm text-slate-100 text-center tabular-nums focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-colors duration-150"
+                      />
                     </div>
-                    <input
-                      type="number"
-                      value={denominaciones[d.valor]}
-                      onChange={(e) => handleDenominacionChange(d.valor, e.target.value)}
-                      placeholder="0"
-                      className="w-14 h-8 rounded-md bg-slate-900 border border-white/10 text-sm text-slate-100 text-center tabular-nums focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-colors duration-150"
-                    />
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+
+              {mostrarBilletesBajos && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mt-2">
+                  {BILLETES.slice(4).map((d) => {
+                    const cantidad = parseInt(denominaciones[d.valor] || '0') || 0;
+                    const subtotal = cantidad * d.valor;
+                    return (
+                      <div
+                        key={d.valor}
+                        className="flex items-center gap-2 bg-slate-800/50 border border-white/5 rounded-lg p-2"
+                      >
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium text-slate-300 tabular-nums">
+                            {d.label}
+                          </p>
+                          {cantidad > 0 && (
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              = {formatCurrency(subtotal)}
+                            </p>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          value={denominaciones[d.valor] || ''}
+                          onChange={(e) =>
+                            handleDenominacionChange(d.valor, e.target.value)
+                          }
+                          placeholder="0"
+                          className="w-14 h-8 rounded-md bg-slate-900 border border-white/10 text-sm text-slate-100 text-center tabular-nums focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-colors duration-150"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <button
+                onClick={() => setMostrarBilletesBajos(!mostrarBilletesBajos)}
+                className="mt-2 w-full rounded-lg border border-dashed border-white/10 bg-slate-800/30 py-2 text-xs font-medium text-slate-400 hover:text-slate-200 hover:border-white/20 transition-colors"
+              >
+                {mostrarBilletesBajos
+                  ? '▲ Ocultar billetes bajos'
+                  : `▼ Mostrar billetes de $1 a $50 (${BILLETES.length - 4})`}
+              </button>
+            </div>
+
+            {/* Monedas */}
+            <div>
+              <button
+                onClick={() => setMostrarMonedas(!mostrarMonedas)}
+                className="flex items-center justify-between w-full mb-2"
+              >
+                <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+                  Monedas
+                </p>
+                <span className="text-xs text-slate-500">
+                  {MONEDAS.reduce(
+                    (s, m) => s + (parseInt(denominaciones[m.valor] || '0') || 0),
+                    0
+                  )}{' '}
+                  pzs {mostrarMonedas ? '▲' : '▼'}
+                </span>
+              </button>
+              {mostrarMonedas && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {MONEDAS.map((d) => {
+                    const cantidad = parseInt(denominaciones[d.valor] || '0') || 0;
+                    const subtotal = cantidad * d.valor;
+                    return (
+                      <div
+                        key={d.valor}
+                        className="flex items-center gap-2 bg-slate-800/50 border border-white/5 rounded-lg p-2"
+                      >
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium text-slate-300 tabular-nums">
+                            {d.label}
+                          </p>
+                          {cantidad > 0 && (
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              = {formatCurrency(subtotal)}
+                            </p>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          value={denominaciones[d.valor] || ''}
+                          onChange={(e) =>
+                            handleDenominacionChange(d.valor, e.target.value)
+                          }
+                          placeholder="0"
+                          className="w-14 h-8 rounded-md bg-slate-900 border border-white/10 text-sm text-slate-100 text-center tabular-nums focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-colors duration-150"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
           {/* Resumen arqueo */}
           <div className="space-y-3">
             <div>
-              <label className="text-xs text-slate-400 mb-1.5 block">Fondo inicial</label>
+              <label className="text-xs text-slate-400 mb-1.5 block">
+                Fondo inicial
+              </label>
               <Input
                 type="number"
                 value={fondoInicial}
                 onChange={(e) => setFondoInicial(e.target.value)}
                 className="tabular-nums"
+                placeholder="0"
                 leftIcon={<Wallet className="w-4 h-4" />}
               />
             </div>
             <div>
-              <label className="text-xs text-slate-400 mb-1.5 block">Retiros del día</label>
+              <label className="text-xs text-slate-400 mb-1.5 block">
+                Retiros del día
+              </label>
               <Input
                 type="number"
                 value={retiros}
                 onChange={(e) => setRetiros(e.target.value)}
                 className="tabular-nums"
+                placeholder="0"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400 mb-1.5 block">
+                Notas (opcional)
+              </label>
+              <Input
+                value={notas}
+                onChange={(e) => setNotas(e.target.value)}
+                placeholder="Ej: Faltó $50, revisar…"
               />
             </div>
 
             <div className="space-y-2 pt-2 border-t border-white/10">
-              <Row label="Ventas en efectivo" value={ventasEfectivo} />
-              <Row label="Pagos de fiados" value={pagosFiadosHoy} />
-              <Row label="Retiros" value={-retirosNum} negative />
-              <Row label="Fondo inicial" value={fondoInicialNum} />
+              <Row label="Ventas en efectivo" value={resumen.metodos.efectivo} />
+              <Row label="Pagos de fiados" value={pagosFiadosEfectivo} positive />
+              <Row label="Fondo inicial" value={arqueo.fondo} positive />
+              <Row label="Gastos" value={-resumen.totalGastos} negative />
+              <Row label="Fiados otorgados" value={-resumen.totalFiadosOtorgados} negative />
+              <Row label="Retiros" value={-arqueo.retiros} negative />
               <div className="pt-2 border-t border-white/10">
-                <Row label="Esperado en caja" value={efectivoEsperado} bold />
+                <Row label="Esperado en caja" value={arqueo.efectivoEsperado} bold />
               </div>
-              <Row label="Contado (arqueo)" value={montoContado} bold />
+              <Row
+                label={`Contado (${totalPiezas} pzs)`}
+                value={arqueo.totalContado}
+                bold
+              />
 
-              {/* Diferencia */}
               <div
                 className={cn(
                   'rounded-lg p-3 mt-2 border',
-                  diferencia === 0
+                  arqueo.diferencia === 0
                     ? 'bg-slate-800/50 border-white/10'
-                    : diferencia > 0
-                    ? 'bg-emerald-500/10 border-emerald-500/20'
-                    : 'bg-red-500/10 border-red-500/20'
+                    : arqueo.diferencia > 0
+                      ? 'bg-emerald-500/10 border-emerald-500/20'
+                      : 'bg-red-500/10 border-red-500/20'
                 )}
               >
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    {diferencia === 0 ? (
-                      <Check className="w-4 h-4 text-slate-400" />
-                    ) : diferencia > 0 ? (
+                    {arqueo.diferencia === 0 ? (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    ) : arqueo.diferencia > 0 ? (
                       <ArrowUpRight className="w-4 h-4 text-emerald-400" />
                     ) : (
                       <ArrowDownRight className="w-4 h-4 text-red-400" />
                     )}
-                    <span className="text-sm font-medium text-slate-200">Diferencia</span>
+                    <span className="text-sm font-medium text-slate-200">
+                      {arqueo.diferencia === 0
+                        ? 'Cuadrado'
+                        : arqueo.diferencia > 0
+                          ? 'Sobran'
+                          : 'Faltan'}
+                    </span>
                   </div>
                   <span
                     className={cn(
                       'text-lg font-semibold tabular-nums',
-                      diferencia === 0
-                        ? 'text-slate-100'
-                        : diferencia > 0
+                      arqueo.diferencia === 0
                         ? 'text-emerald-400'
-                        : 'text-red-400'
+                        : arqueo.diferencia > 0
+                          ? 'text-emerald-400'
+                          : 'text-red-400'
                     )}
                   >
-                    {diferencia > 0 ? '+' : ''}{formatCurrency(diferencia)}
+                    {arqueo.diferencia > 0 ? '+' : ''}
+                    {formatCurrency(arqueo.diferencia)}
                   </span>
                 </div>
-                {diferencia !== 0 && (
-                  <p className="text-xs text-slate-400 mt-1.5">
-                    {diferencia > 0
-                      ? `Sobran ${formatCurrency(Math.abs(diferencia))} CUP en caja`
-                      : `Faltan ${formatCurrency(Math.abs(diferencia))} CUP en caja`}
-                  </p>
-                )}
               </div>
             </div>
 
-            <Button
-              fullWidth
-              size="lg"
-              onClick={guardarCierre}
-              leftIcon={cierreGuardado ? <Check className="w-5 h-5" /> : <Save className="w-5 h-5" />}
-              variant={cierreGuardado ? 'secondary' : 'primary'}
-            >
-              {cierreGuardado ? 'Cierre guardado' : 'Guardar cierre'}
-            </Button>
+            <div className="flex items-center gap-2">
+              {totalPiezas > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={limpiarArqueo}
+                  className="flex-shrink-0"
+                >
+                  Limpiar
+                </Button>
+              )}
+              <Button
+                fullWidth
+                size="lg"
+                onClick={() => setMostrarModalCierre(true)}
+                leftIcon={<Save className="w-5 h-5" />}
+                disabled={cajaCerrada}
+              >
+                {cajaCerrada ? 'Caja ya cerrada' : 'Guardar cierre'}
+              </Button>
+            </div>
           </div>
         </div>
       </Card>
@@ -404,39 +894,50 @@ export function CierreCaja() {
                 key={c.id}
                 className="flex items-center justify-between py-3 px-3 rounded-lg bg-slate-800/30 border border-white/5 hover:border-white/10 transition-colors duration-150"
               >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center shrink-0">
                     <Wallet className="w-4 h-4 text-slate-400" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-sm font-medium text-slate-100">
-                      {new Date(c.fecha).toLocaleDateString('es', { weekday: 'short', day: 'numeric', month: 'short' })}
+                      {new Date(c.fecha).toLocaleDateString('es', {
+                        weekday: 'short',
+                        day: 'numeric',
+                        month: 'short',
+                      })}
                     </p>
-                    <p className="text-xs text-slate-500">{c.vendedorNombre}</p>
+                    <p className="text-xs text-slate-500 truncate">
+                      {c.realizadoPor}
+                    </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-4">
-                  <div className="text-right">
+                <div className="flex items-center gap-4 shrink-0">
+                  <div className="text-right hidden sm:block">
                     <p className="text-xs text-slate-500">Ventas</p>
-                    <p className="text-sm font-medium text-slate-100 tabular-nums">{formatCurrency(c.totalVentas)}</p>
+                    <p className="text-sm font-medium text-slate-100 tabular-nums">
+                      {formatCurrency(c.totalVentas)}
+                    </p>
                   </div>
-                  <div className="text-right">
+                  <div className="text-right hidden md:block">
                     <p className="text-xs text-slate-500">Contado</p>
-                    <p className="text-sm font-medium text-slate-100 tabular-nums">{formatCurrency(c.montoReal)}</p>
+                    <p className="text-sm font-medium text-slate-100 tabular-nums">
+                      {formatCurrency(c.montoReal)}
+                    </p>
                   </div>
                   <div className="text-right min-w-[70px]">
-                    <p className="text-xs text-slate-500">Diferencia</p>
+                    <p className="text-xs text-slate-500">Dif.</p>
                     <p
                       className={cn(
                         'text-sm font-semibold tabular-nums',
                         c.diferencia === 0
                           ? 'text-slate-300'
                           : c.diferencia > 0
-                          ? 'text-emerald-400'
-                          : 'text-red-400'
+                            ? 'text-emerald-400'
+                            : 'text-red-400'
                       )}
                     >
-                      {c.diferencia > 0 ? '+' : ''}{formatCurrency(c.diferencia)}
+                      {c.diferencia > 0 ? '+' : ''}
+                      {formatCurrency(c.diferencia)}
                     </p>
                   </div>
                 </div>
@@ -451,6 +952,138 @@ export function CierreCaja() {
           />
         )}
       </Card>
+
+      {/* Modal confirmar cierre */}
+      <Modal
+        open={mostrarModalCierre}
+        onClose={() => setMostrarModalCierre(false)}
+        title="Confirmar cierre de caja"
+        description="Una vez guardado, la caja se marcará como cerrada"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setMostrarModalCierre(false)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              onClick={confirmarCierre}
+              leftIcon={<Save className="w-4 h-4" />}
+            >
+              Guardar y cerrar
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="rounded-lg border border-white/10 bg-slate-800/40 p-3 space-y-1.5">
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-400">Total ventas</span>
+              <span className="text-slate-100 tabular-nums">
+                {formatCurrency(resumen.totalVentas)}
+              </span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-400">Esperado en caja</span>
+              <span className="text-slate-100 tabular-nums">
+                {formatCurrency(arqueo.efectivoEsperado)}
+              </span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-400">Contado</span>
+              <span className="text-slate-100 tabular-nums">
+                {formatCurrency(arqueo.totalContado)}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className={cn(
+              'rounded-lg p-3 border text-center',
+              arqueo.diferencia === 0
+                ? 'bg-emerald-500/10 border-emerald-500/20'
+                : arqueo.diferencia > 0
+                  ? 'bg-amber-500/10 border-amber-500/20'
+                  : 'bg-red-500/10 border-red-500/20'
+            )}
+          >
+            <p className="text-xs text-slate-400 mb-1">Diferencia</p>
+            <p
+              className={cn(
+                'text-2xl font-semibold tabular-nums',
+                arqueo.diferencia === 0
+                  ? 'text-emerald-400'
+                  : arqueo.diferencia > 0
+                    ? 'text-amber-400'
+                    : 'text-red-400'
+              )}
+            >
+              {arqueo.diferencia > 0 ? '+' : ''}
+              {formatCurrency(arqueo.diferencia)}
+            </p>
+            {arqueo.diferencia !== 0 && (
+              <p className="text-xs text-slate-400 mt-1">
+                {arqueo.diferencia > 0
+                  ? 'Sobran en caja'
+                  : 'Faltan en caja'}
+              </p>
+            )}
+          </div>
+
+          <p className="text-xs text-slate-500 text-center">
+            ¿Deseas guardar este cierre? La caja quedará cerrada hasta que la
+            reabras manualmente.
+          </p>
+        </div>
+      </Modal>
+
+      {/* Modal reabrir caja */}
+      <Modal
+        open={modalReapertura}
+        onClose={() => setModalReapertura(false)}
+        title="Reabrir caja"
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setModalReapertura(false)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              onClick={async () => {
+                if (!motivoReapertura.trim()) {
+                  toast.warn('Motivo requerido');
+                  return;
+                }
+                if (!pdvActivo?.id) return;
+                reabrirCaja(pdvActivo.id, 'Admin', motivoReapertura.trim());
+                await registrarLog('gasto_editado', 'Caja reabierta', {
+                  detalles: motivoReapertura.trim(),
+                });
+                setCajaCerrada(false);
+                setModalReapertura(false);
+                setMotivoReapertura('');
+                toast.ok('Caja reabierta');
+              }}
+              disabled={!motivoReapertura.trim()}
+            >
+              Reabrir
+            </Button>
+          </>
+        }
+      >
+        <label className="text-xs text-slate-400 mb-1.5 block">Motivo *</label>
+        <textarea
+          value={motivoReapertura}
+          onChange={(e) => setMotivoReapertura(e.target.value)}
+          className="w-full rounded-lg bg-slate-900 border border-white/10 text-sm text-slate-100 px-3 py-2 focus:outline-none focus:border-blue-500"
+          rows={3}
+          placeholder="Ej: Faltó cobrar una venta…"
+        />
+      </Modal>
     </div>
   );
 }
@@ -460,11 +1093,13 @@ function Row({
   value,
   bold,
   negative,
+  positive,
 }: {
   label: string;
   value: number;
   bold?: boolean;
   negative?: boolean;
+  positive?: boolean;
 }) {
   return (
     <div className="flex items-center justify-between">
@@ -473,14 +1108,13 @@ function Row({
         className={cn(
           'tabular-nums',
           bold ? 'text-sm font-semibold text-white' : 'text-sm text-slate-200',
-          negative && value !== 0 && 'text-red-400'
+          negative && value !== 0 && 'text-red-400',
+          positive && value > 0 && 'text-emerald-400'
         )}
       >
-        {value < 0 ? '-' : ''}{formatCurrency(Math.abs(value))}
+        {value < 0 ? '-' : value > 0 && positive ? '+' : ''}
+        {formatCurrency(Math.abs(value))}
       </span>
     </div>
   );
 }
-
-// Need to import mockProductos for ganancia calc
-import { mockProductos } from '@/mockData';

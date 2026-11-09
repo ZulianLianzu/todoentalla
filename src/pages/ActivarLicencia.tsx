@@ -83,7 +83,7 @@ export default function ActivarLicencia({ onActivar, bloqueada = true }: Activar
                         <p className="mt-2 text-sm text-gray-400 md:text-base">
                             {bloqueada
                                 ? `Tu prueba gratuita de ${DIAS_PRUEBA} días ha terminado.`
-                                : 'Introduce tu código para activar CuentaClara.'}
+                                : 'Introduce tu código para activar TodoenTalla.'}
                         </p>
                     </div>
 

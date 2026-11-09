@@ -1,36 +1,59 @@
 import { useState, useEffect, useRef } from 'react';
+import { Construction } from 'lucide-react';
 
-import type { Usuario } from './db';
+// Providers y contexto
 import { ThemeProvider } from './ThemeContext';
 import { PuntoDeVentaProvider } from './contexts/PuntoDeVentaContext';
+
+// Layout
 import { AppShell } from './layout/AppShell';
 import { Sidebar } from './layout/Sidebar';
 import { PageHeader } from './layout/PageHeader';
 
 // Pantallas
-import { Login } from './pages/Login';
+import Login from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
 import { NuevaVenta } from './pages/NuevaVenta';
 import { CierreCaja } from './pages/CierreCaja';
-import { PuntosDeVenta } from './pages/PuntosDeVenta';
-import { Configuracion } from './pages/Configuracion';
 import { Categorias } from './pages/Categorias';
+import { Clientes } from './pages/Clientes';
+import { HistorialVentas } from './pages/HistorialVentas';
+import { Configuracion } from './pages/Configuracion';
 import { Gastos } from './pages/Gastos';
 import { TasasCambio } from './pages/TasasCambio';
+import { PuntosDeVenta } from './pages/PuntosDeVenta';
 import { Reportes } from './pages/Reportes';
+import { Compras } from './pages/Compras';
+import { MovimientosInventario } from './pages/MovimientosInventario';
+import { Proveedores } from './pages/Proveedores';
+import { Transferencias } from './pages/Transferencias';
+import { Etiquetas } from './pages/Etiquetas';
+import { ConteoFisico } from './pages/ConteoFisico';
+import { Cotizaciones } from './pages/Cotizaciones';
+import { Devoluciones } from './pages/Devoluciones';
+import { Comisiones } from './pages/Comisiones';
+import { Usuarios } from './pages/Usuarios';
+import { Seguridad } from './pages/Seguridad';
+import { Ayuda } from './pages/Ayuda';
+import SistemaLicencia from './pages/SistemaLicencia'; // <-- Ahora sí existe
+import CentroMigracion from './pages/migracion/CentroMigracion'; // <-- Ahora sí existe
+
+// Heredados
 import WelcomeScreen from './pages/WelcomeScreen';
 import ActivarLicencia from './pages/ActivarLicencia';
 import Kiosco from './pages/Kiosco';
 import ClaraIA from './pages/ClaraIA';
 
-// Componentes y utilidades
+// Componentes compartidos
 import { Card, Button, EmptyState } from './components/ui';
 import ToastContainer from './components/ToastContainer';
 import IndicadorAhorro from './components/IndicadorAhorro';
+
+// Hooks y utils
 import { useBateria } from './hooks/useBateria';
 import { modoAhorro } from './utils/modoAhorro';
-import { Construction } from 'lucide-react';
-
+import { db } from './db';
+import type { Usuario } from './db';
 import {
   esPrimeraInstalacion,
   obtenerFechaInstalacion,
@@ -50,7 +73,6 @@ function App() {
   const [estado, setEstado] = useState<EstadoApp>('cargando');
   const [usuarioActual, setUsuarioActual] = useState<Usuario | null>(null);
   const [activePage, setActivePage] = useState('dashboard');
-  const [sidebarAbierto, setSidebarAbierto] = useState(false);
 
   const [esMaster, setEsMaster] = useState(false);
   const [licenciaActiva, setLicenciaActiva] = useState(false);
@@ -63,7 +85,11 @@ function App() {
   // 🔋 Modo ahorro
   const bateria = useBateria();
   const [ahorroManual, setAhorroManual] = useState(() => {
-    try { return localStorage.getItem('cc.modo-ahorro-manual') === '1'; } catch { return false; }
+    try {
+      return localStorage.getItem('cc.modo-ahorro-manual') === '1';
+    } catch {
+      return false;
+    }
   });
 
   const timeoutRef = useRef<number | null>(null);
@@ -71,11 +97,8 @@ function App() {
   // ===== ARRANQUE =====
   useEffect(() => {
     (async () => {
-      // 1) Seed inicial: si no hay PDV ni usuarios, crear datos por defecto
+      // 1) Seed inicial
       try {
-        const { db } = await import('./db');
-
-        // PDV por defecto
         let pdvs = await db.puntosDeVenta.toArray();
         let pdvId: number;
         if (pdvs.length === 0) {
@@ -85,12 +108,10 @@ function App() {
             activo: true,
             creadoEn: new Date(),
           });
-          console.log('[seed] PDV "Principal" creado con id', pdvId);
         } else {
           pdvId = pdvs[0].id!;
         }
 
-        // Categoría por defecto
         const cats = await db.categorias.toArray();
         if (cats.length === 0) {
           await db.categorias.add({
@@ -99,10 +120,8 @@ function App() {
             descripcion: 'Categoría por defecto',
             creadoEn: new Date(),
           });
-          console.log('[seed] Categoría "General" creada');
         }
 
-        // Usuario admin por defecto
         const usuarios = await db.usuarios.toArray();
         if (usuarios.length === 0) {
           await db.usuarios.add({
@@ -113,27 +132,32 @@ function App() {
             puntosDeVentaIds: [pdvId],
             activo: true,
           });
-          console.log('[seed] Usuario admin creado. PIN: 1234');
         }
       } catch (e) {
-        console.error('[seed] Error creando datos iniciales:', e);
+        console.error('[seed] Error:', e);
       }
 
-      // 2) Continuar con el arranque normal
+      // 2) Arranque normal
       const p = await cargarPreferencias();
       setPrefs(p);
       aplicarPreferenciasVisuales(p);
 
       const esPrimera = await esPrimeraInstalacion();
-      if (esPrimera) { setEstado('bienvenida'); return; }
+      if (esPrimera) {
+        setEstado('bienvenida');
+        return;
+      }
 
       const info = await obtenerInfoLicencia();
       setEsMaster(info.esMaster);
       setLicenciaActiva(info.activa);
       setDiasRestantes(info.diasRestantes);
 
-      if (info.activa) { setEstado('login'); return; }
-      setEstado(info.diasRestantes > 0 ? 'login' : 'bloqueado');
+      if (info.activa) {
+        setEstado('login');
+        return;
+      }
+      setEstado(info.activa || info.diasRestantes > 0 ? 'login' : 'bloqueado');
     })();
   }, []);
 
@@ -162,7 +186,9 @@ function App() {
       try {
         const saved = localStorage.getItem('cc.modo-ahorro-manual') === '1';
         if (saved !== ahorroManual) setAhorroManual(saved);
-      } catch { /* noop */ }
+      } catch {
+        /* noop */
+      }
     };
     window.addEventListener('storage', handler);
     window.addEventListener('cc-ahorro-cambiado', handler);
@@ -172,7 +198,7 @@ function App() {
     };
   }, [ahorroManual]);
 
-  // ===== AUTO-LOGOUT POR INACTIVIDAD =====
+  // ===== AUTO-LOGOUT =====
   useEffect(() => {
     if (!usuarioActual || !prefs.autoLogoutMinutos) return;
 
@@ -192,20 +218,21 @@ function App() {
     };
 
     const eventos = ['mousedown', 'keydown', 'touchstart', 'scroll'];
-    eventos.forEach(e => window.addEventListener(e, resetear));
+    eventos.forEach((e) => window.addEventListener(e, resetear));
     resetear();
 
     return () => {
       limpiar();
-      eventos.forEach(e => window.removeEventListener(e, resetear));
+      eventos.forEach((e) => window.removeEventListener(e, resetear));
     };
   }, [usuarioActual, prefs.autoLogoutMinutos]);
 
   // ===== VALIDAR PERMISOS DEL VENDEDOR =====
   useEffect(() => {
     if (!usuarioActual || usuarioActual.rol !== 'vendedor') return;
-    if (activePage === 'venta' || activePage === 'nueva-venta' || activePage === 'ayuda') return;
-    if (!vendedorPuedeVer(activePage, prefs)) {
+    if (activePage === 'nueva-venta' || activePage === 'ayuda') return;
+    const vistaTraducida = activePage === 'nueva-venta' ? 'venta' : activePage;
+    if (!vendedorPuedeVer(vistaTraducida, prefs)) {
       setActivePage('nueva-venta');
     }
   }, [activePage, usuarioActual, prefs.vistasPermitidasVendedor]);
@@ -215,6 +242,7 @@ function App() {
     if (!prefs.mostrarIA && iaAbierta) setIaAbierta(false);
   }, [prefs.mostrarIA, iaAbierta]);
 
+  // ===== HELPERS =====
   const refrescarInfoLicencia = async () => {
     const info = await obtenerInfoLicencia();
     setEsMaster(info.esMaster);
@@ -228,7 +256,9 @@ function App() {
     setEstado('login');
   };
 
-  const irAActivar = () => { setEstado('activar'); };
+  const irAActivar = () => {
+    setEstado('activar');
+  };
 
   const handleLogin = (usuario: Usuario) => {
     setUsuarioActual(usuario);
@@ -240,17 +270,13 @@ function App() {
   const cerrarSesion = () => {
     setUsuarioActual(null);
     setActivePage('dashboard');
-    setSidebarAbierto(false);
     setMostrarLoginKiosco(false);
     setIaAbierta(false);
     setEstado('login');
   };
 
-  const toggleSidebar = () => setSidebarAbierto(v => !v);
-
   const cambiarVista = (vista: string) => {
     setActivePage(vista);
-    if (window.innerWidth < 1024) setSidebarAbierto(false);
   };
 
   // ===== RENDER POR ESTADO =====
@@ -268,7 +294,10 @@ function App() {
   if (estado === 'bienvenida') {
     return (
       <ThemeProvider>
-        <WelcomeScreen onComenzarPrueba={comenzarPrueba} onActivarLicencia={irAActivar} />
+        <WelcomeScreen
+          onComenzarPrueba={comenzarPrueba}
+          onActivarLicencia={irAActivar}
+        />
       </ThemeProvider>
     );
   }
@@ -276,7 +305,13 @@ function App() {
   if (estado === 'activar') {
     return (
       <ThemeProvider>
-        <ActivarLicencia bloqueada={false} onActivar={async () => { await refrescarInfoLicencia(); setEstado('login'); }} />
+        <ActivarLicencia
+          bloqueada={false}
+          onActivar={async () => {
+            await refrescarInfoLicencia();
+            setEstado('login');
+          }}
+        />
       </ThemeProvider>
     );
   }
@@ -284,7 +319,13 @@ function App() {
   if (estado === 'bloqueado') {
     return (
       <ThemeProvider>
-        <ActivarLicencia bloqueada={true} onActivar={async () => { await refrescarInfoLicencia(); setEstado('login'); }} />
+        <ActivarLicencia
+          bloqueada={true}
+          onActivar={async () => {
+            await refrescarInfoLicencia();
+            setEstado('login');
+          }}
+        />
       </ThemeProvider>
     );
   }
@@ -293,7 +334,10 @@ function App() {
     if (prefs.kiosco.activo && !mostrarLoginKiosco) {
       return (
         <ThemeProvider>
-          <Kiosco config={prefs.kiosco} onIniciarSesion={() => setMostrarLoginKiosco(true)} />
+          <Kiosco
+            config={prefs.kiosco}
+            onIniciarSesion={() => setMostrarLoginKiosco(true)}
+          />
         </ThemeProvider>
       );
     }
@@ -304,20 +348,54 @@ function App() {
     );
   }
 
-  // ===== ROUTING DE PANTALLAS =====
+  // ===== ROUTING DE PANTALLAS (DENTRO DEL APP SHELL) =====
   const renderPage = () => {
-    // IDs de Bolt
     if (activePage === 'dashboard') return <Dashboard />;
     if (activePage === 'nueva-venta') return <NuevaVenta usuarioActual={usuarioActual} />;
+    if (activePage === 'historial') return <HistorialVentas />;
     if (activePage === 'cierre') return <CierreCaja />;
-    if (activePage === 'puntos-venta') return <PuntosDeVenta />;
-    if (activePage === 'configuracion') return <Configuracion usuarioActual={usuarioActual} />;
     if (activePage === 'categorias') return <Categorias />;
-    if (activePage === 'gastos') return <Gastos />;
-    if (activePage === 'tasas') return <TasasCambio />;
-    if (activePage === 'reportes') return <Reportes />;
+    if (activePage === 'clientes') return <Clientes />;
+    if (activePage === 'configuracion') return <Configuracion usuarioActual={usuarioActual} />;
+    if (activePage === 'gastos') return <Gastos usuarioActual={usuarioActual} />;
+    if (activePage === 'tasas') return <TasasCambio usuarioActual={usuarioActual} />;
+    if (activePage === 'proveedores') return <Proveedores usuarioActual={usuarioActual} />;
+    if (activePage === 'compras') return <Compras usuarioActual={usuarioActual} />;
+    if (activePage === 'movimientos') return <MovimientosInventario />;
+    if (activePage === 'puntos-venta') return <PuntosDeVenta usuarioActual={usuarioActual} />;
+    if (activePage === 'transferencias') return <Transferencias usuarioActual={usuarioActual} />;
+    if (activePage === 'etiquetas') return <Etiquetas />;
+    if (activePage === 'conteo') return <ConteoFisico usuarioActual={usuarioActual} />;
+    if (activePage === 'devoluciones') return <Devoluciones usuarioActual={usuarioActual} />;
+    if (activePage === 'cotizaciones') return <Cotizaciones usuarioActual={usuarioActual} onIrAVista={cambiarVista} />;
+    if (activePage === 'comisiones') return <Comisiones />;
+    if (activePage === 'usuarios') return <Usuarios usuarioActual={usuarioActual} />;
+    if (activePage === 'reportes') return <Reportes usuarioActual={usuarioActual} />;
+    if (activePage === 'seguridad') return <Seguridad />;
+    if (activePage === 'ayuda') return <Ayuda />;
 
-    // Pendientes (pantallas que Bolt no implementó)
+    // Rutas de Administrador
+    if (activePage === 'licencias') {
+      return (
+        <SistemaLicencia
+          onActivar={async () => {
+            await refrescarInfoLicencia();
+            setActivePage('dashboard');
+          }}
+        />
+      );
+    }
+
+    if (activePage === 'centro-migracion') {
+      return (
+        <CentroMigracion
+          usuarioActual={usuarioActual}
+          onVolver={() => setActivePage('dashboard')}
+        />
+      );
+    }
+
+    // Placeholder
     return (
       <div className="animate-fade-in">
         <PageHeader
@@ -328,7 +406,7 @@ function App() {
           <EmptyState
             icon={<Construction className="w-6 h-6" />}
             title="Próximamente"
-            description="Esta página se conectará a la lógica real en la siguiente fase del proyecto."
+            description="Esta pantalla se conectará a la lógica real en la siguiente fase del proyecto."
             action={
               <Button variant="secondary" onClick={() => setActivePage('dashboard')}>
                 Volver al Dashboard
@@ -361,7 +439,7 @@ function App() {
           {renderPage()}
         </AppShell>
 
-        {/* Botón flotante IA */}
+        {/* Botón flotante de Clara */}
         {!iaAbierta && prefs.mostrarIA && esAdminOJefe && (
           <button
             onPointerDown={(e) => {
@@ -384,7 +462,6 @@ function App() {
           />
         )}
 
-        {/* Notificaciones y modo ahorro */}
         <ToastContainer />
 
         {(bateria.ahorroPorBateria || ahorroManual) && (
@@ -392,11 +469,19 @@ function App() {
             nivel={bateria.nivel}
             soportado={bateria.soportado}
             manual={ahorroManual && !bateria.ahorroPorBateria}
-            onDesactivar={ahorroManual ? () => {
-              setAhorroManual(false);
-              try { localStorage.setItem('cc.modo-ahorro-manual', '0'); } catch { /* noop */ }
-              window.dispatchEvent(new Event('cc-ahorro-cambiado'));
-            } : undefined}
+            onDesactivar={
+              ahorroManual
+                ? () => {
+                  setAhorroManual(false);
+                  try {
+                    localStorage.setItem('cc.modo-ahorro-manual', '0');
+                  } catch {
+                    /* noop */
+                  }
+                  window.dispatchEvent(new Event('cc-ahorro-cambiado'));
+                }
+                : undefined
+            }
           />
         )}
       </PuntoDeVentaProvider>
@@ -406,11 +491,6 @@ function App() {
 
 function pageTitle(id: string): string {
   const titles: Record<string, string> = {
-    'nueva-venta': 'Nueva Venta',
-    historial: 'Historial de Ventas',
-    cierre: 'Cierre de Caja',
-    categorias: 'Categorías',
-    clientes: 'Clientes',
     proveedores: 'Proveedores',
     compras: 'Compras',
     movimientos: 'Movimientos de Inventario',
@@ -418,15 +498,10 @@ function pageTitle(id: string): string {
     etiquetas: 'Etiquetas',
     conteo: 'Conteo Físico',
     devoluciones: 'Devoluciones',
-    gastos: 'Gastos',
-    tasas: 'Tasas de Cambio',
-    reportes: 'Reportes',
     cotizaciones: 'Cotizaciones',
     comisiones: 'Comisiones',
     usuarios: 'Usuarios',
-    'puntos-venta': 'Puntos de Venta',
     seguridad: 'Seguridad / Logs',
-    configuracion: 'Configuración',
     ayuda: 'Ayuda / Guía',
   };
   return titles[id] ?? 'Página';

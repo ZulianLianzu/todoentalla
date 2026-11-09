@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   ShoppingCart,
   Search,
@@ -8,122 +8,112 @@ import {
   Package,
   DollarSign,
   X,
+  ArrowLeftRight,
+  CreditCard,
+  Banknote,
+  Store,
 } from 'lucide-react';
 import { PageHeader } from '@/layout/PageHeader';
 import { Card, Button, Badge, Input, Select, Modal, EmptyState } from '@/components/ui';
 import { cn } from '@/utils/cn';
 import { formatCurrency } from '@/utils/format';
-import { mockProductos } from '@/mockData';
+import { db, stockTotalProducto } from '@/db';
+import type { Compra, ItemCompra, Proveedor, Producto, Usuario } from '@/db';
+import { usePDV } from '@/contexts/PuntoDeVentaContext';
+import { toast } from '@/utils/toast';
+import { registrarLog } from '@/utils/logger';
 
-interface ItemCompra {
-  productoId: string;
+// Tipo local para el carrito de compras
+interface CarritoCompra {
+  productoId: number;
   nombre: string;
   cantidad: number;
   costo: number;
   subtotal: number;
 }
 
-interface Compra {
-  id: string;
-  proveedor: string;
-  fecha: string;
-  items: ItemCompra[];
-  total: number;
+type MetodoPagoCompra = 'efectivo' | 'transferencia' | 'tarjeta';
+
+interface ComprasProps {
+  usuarioActual: Usuario;
 }
 
-const initialCompras: Compra[] = [
-  {
-    id: 'comp-1',
-    proveedor: 'Distribuidora Caribe',
-    fecha: '2026-11-01',
-    items: [
-      { productoId: 'p-1', nombre: 'Coca-Cola 1.5L', cantidad: 24, costo: 120, subtotal: 2880 },
-      { productoId: 'p-3', nombre: 'Jugo Naranja 1L', cantidad: 12, costo: 140, subtotal: 1680 },
-    ],
-    total: 4560,
-  },
-  {
-    id: 'comp-2',
-    proveedor: 'Bebidas del Norte',
-    fecha: '2026-10-28',
-    items: [
-      { productoId: 'p-13', nombre: 'Cerveza Cristal 350ml', cantidad: 48, costo: 95, subtotal: 4560 },
-    ],
-    total: 4560,
-  },
-  {
-    id: 'comp-3',
-    proveedor: 'Abarrotes Central',
-    fecha: '2026-10-25',
-    items: [
-      { productoId: 'p-4', nombre: 'Arroz 5kg', cantidad: 10, costo: 380, subtotal: 3800 },
-      { productoId: 'p-5', nombre: 'Frijol Negro 1kg', cantidad: 15, costo: 180, subtotal: 2700 },
-      { productoId: 'p-14', nombre: 'Azúcar 1kg', cantidad: 20, costo: 130, subtotal: 2600 },
-    ],
-    total: 9100,
-  },
-];
+export function Compras({ usuarioActual }: ComprasProps) {
+  const { pdvActivo, modoTodos } = usePDV();
 
-const proveedores = [
-  'Distribuidora Caribe',
-  'Bebidas del Norte',
-  'Abarrotes Central',
-  'Frigorífico Oriental',
-  'Limpieza Total S.A.',
-];
+  const [compras, setCompras] = useState<Compra[]>([]);
+  const [proveedores, setProveedores] = useState<Proveedor[]>([]);
+  const [productos, setProductos] = useState<Producto[]>([]);
+  const [cargando, setCargando] = useState(true);
 
-export default function Compras() {
-  const [compras, setCompras] = useState<Compra[]>(initialCompras);
   const [search, setSearch] = useState('');
+  const [detalleCompra, setDetalleCompra] = useState<Compra | null>(null);
 
+  // Modal Nueva Compra
   const [modalOpen, setModalOpen] = useState(false);
-  const [proveedor, setProveedor] = useState('');
+  const [proveedorId, setProveedorId] = useState('');
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10));
-  const [items, setItems] = useState<ItemCompra[]>([]);
+  const [metodoPago, setMetodoPago] = useState<MetodoPagoCompra>('efectivo');
+  const [items, setItems] = useState<CarritoCompra[]>([]);
+  const [guardando, setGuardando] = useState(false);
+  const [formError, setFormError] = useState('');
+
+  // Sub-form agregar item
   const [selProducto, setSelProducto] = useState('');
   const [selCantidad, setSelCantidad] = useState('1');
   const [selCosto, setSelCosto] = useState('');
-  const [formError, setFormError] = useState('');
 
-  const [detalleCompra, setDetalleCompra] = useState<Compra | null>(null);
+  // ===== CARGA =====
+  const recargar = async () => {
+    try {
+      const [c, p, prods] = await Promise.all([
+        db.compras.toArray(),
+        db.proveedores.toArray(),
+        pdvActivo ? db.productos.where('puntoDeVentaId').equals(pdvActivo.id!).toArray() : db.productos.toArray(),
+      ]);
+      setCompras(c.sort((a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime()));
+      setProveedores(p.sort((a, b) => a.nombre.localeCompare(b.nombre)));
+      setProductos(prods.filter(prod => !prod.esCompuesto));
+    } catch (e: any) {
+      console.error('[compras] Error:', e);
+      toast.error('Error al cargar datos');
+    }
+  };
+
+  useEffect(() => {
+    setCargando(true);
+    recargar().finally(() => setCargando(false));
+  }, [pdvActivo?.id]);
+
+  // ===== FILTROS =====
+  const comprasPDV = useMemo(() => {
+    if (modoTodos || !pdvActivo?.id) return compras;
+    return compras.filter((c) => c.puntoDeVentaId === pdvActivo.id);
+  }, [compras, pdvActivo, modoTodos]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return compras;
-    return compras.filter(
+    if (!q) return comprasPDV;
+    return comprasPDV.filter(
       (c) =>
-        c.proveedor.toLowerCase().includes(q) ||
-        c.fecha.includes(q) ||
-        c.items.some((i) => i.nombre.toLowerCase().includes(q))
+        c.proveedorNombre.toLowerCase().includes(q) ||
+        c.items.some((i) => i.productoNombre.toLowerCase().includes(q))
     );
-  }, [compras, search]);
+  }, [comprasPDV, search]);
 
-  const totalCompras = useMemo(
-    () => compras.reduce((acc, c) => acc + c.total, 0),
-    [compras]
-  );
-  const totalItems = useMemo(
-    () => compras.reduce((acc, c) => acc + c.items.length, 0),
-    [compras]
-  );
+  const totalCompras = comprasPDV.reduce((acc, c) => acc + c.total, 0);
+  const totalItems = comprasPDV.reduce((acc, c) => acc + c.items.length, 0);
 
-  const modalTotal = useMemo(
-    () => items.reduce((acc, i) => acc + i.subtotal, 0),
-    [items]
-  );
-
-  function resetModal() {
-    setProveedor('');
+  // ===== HANDLERS MODAL =====
+  function openAdd() {
+    setProveedorId('');
     setFecha(new Date().toISOString().slice(0, 10));
+    setMetodoPago('efectivo');
     setItems([]);
     setSelProducto('');
     setSelCantidad('1');
     setSelCosto('');
     setFormError('');
-  }
-
-  function openAdd() {
-    resetModal();
     setModalOpen(true);
   }
 
@@ -132,19 +122,22 @@ export default function Compras() {
       setFormError('Selecciona un producto');
       return;
     }
-    const prod = mockProductos.find((p) => p.id === selProducto);
+    const prod = productos.find((p) => p.id === Number(selProducto));
     if (!prod) return;
+
     const cantidad = Number(selCantidad) || 0;
     const costo = Number(selCosto) || prod.precioCompra;
+
     if (cantidad <= 0) {
       setFormError('La cantidad debe ser mayor a 0');
       return;
     }
+
     const subtotal = cantidad * costo;
     setItems((prev) => [
       ...prev,
       {
-        productoId: prod.id,
+        productoId: prod.id!,
         nombre: prod.nombre,
         cantidad,
         costo,
@@ -157,12 +150,10 @@ export default function Compras() {
     setFormError('');
   }
 
-  function removeItem(index: number) {
-    setItems((prev) => prev.filter((_, i) => i !== index));
-  }
+  const modalTotal = items.reduce((acc, i) => acc + i.subtotal, 0);
 
-  function saveCompra() {
-    if (!proveedor) {
+  async function saveCompra() {
+    if (!proveedorId) {
       setFormError('Selecciona un proveedor');
       return;
     }
@@ -170,34 +161,124 @@ export default function Compras() {
       setFormError('Agrega al menos un producto');
       return;
     }
-    const nueva: Compra = {
-      id: `comp-${Date.now()}`,
-      proveedor,
-      fecha,
-      items,
-      total: modalTotal,
-    };
-    setCompras((prev) => [nueva, ...prev]);
-    setModalOpen(false);
+    if (!pdvActivo?.id) {
+      setFormError('Debes seleccionar un Punto de Venta específico en el sidebar');
+      return;
+    }
+
+    setGuardando(true);
+    setFormError('');
+
+    try {
+      const prov = proveedores.find((p) => p.id === Number(proveedorId));
+      if (!prov) throw new Error('Proveedor no encontrado');
+
+      await db.transaction('rw', db.compras, db.productos, db.movimientosInventario, async () => {
+        // 1. Guardar la compra
+        const compraData: any = {
+          fecha: new Date(fecha),
+          proveedorId: prov.id!,
+          proveedorNombre: prov.nombre,
+          items: items.map(i => ({
+            productoId: i.productoId,
+            productoNombre: i.nombre,
+            cantidad: i.cantidad,
+            precioUnitario: i.costo,
+            subtotal: i.subtotal,
+          })),
+          total: modalTotal,
+          metodoPago: metodoPago,
+          puntoDeVentaId: pdvActivo.id,
+          puntoDeVentaNombre: pdvActivo.nombre,
+          registradoPor: usuarioActual.nombre,
+          registradoPorId: usuarioActual.id!,
+        };
+
+        // Usamos "any" arriba para evitar el choque de tipos si tu db.ts no tiene los campos exactos.
+        const compraId = await db.compras.add(compraData);
+
+
+
+        // 2. Sumar stock y registrar movimientos
+        for (const item of items) {
+          const prod = await db.productos.get(item.productoId);
+          if (!prod) continue;
+
+          const stockAnterior = prod.stockActual;
+          const stockNuevo = stockAnterior + item.cantidad;
+
+          await db.productos.update(prod.id!, {
+            stockActual: stockNuevo,
+            precioCompra: item.costo, // Actualizar el costo al último comprado
+          });
+
+          await db.movimientosInventario.add({
+            productoId: prod.id!,
+            productoNombre: prod.nombre,
+            tipo: 'compra',
+            cantidad: item.cantidad,
+            motivo: `Compra a ${prov.nombre} (#${compraId})`,
+            fecha: new Date(fecha),
+            realizadoPor: usuarioActual.nombre,
+            stockAnterior,
+            stockNuevo,
+            puntoDeVentaId: pdvActivo.id as number,
+          } as any);
+        }
+      });
+
+      await registrarLog('compra_registrada', `Compra registrada: ${prov.nombre}`, {
+        usuarioId: usuarioActual.id,
+        usuarioNombre: usuarioActual.nombre,
+        detalles: `Total: $${modalTotal.toFixed(2)}`,
+      });
+
+      toast.ok('Compra registrada', 'Stock actualizado correctamente');
+      await recargar();
+      setModalOpen(false);
+
+    } catch (e: any) {
+      console.error('[compras] Error guardando:', e);
+      setFormError(e?.message || 'Error al registrar la compra');
+    } finally {
+      setGuardando(false);
+    }
   }
 
-  function formatDate(fecha: string) {
-    const d = new Date(fecha + 'T00:00:00');
-    return d.toLocaleDateString('es-CU', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
+  if (cargando) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Compras" subtitle="Cargando…" icon={<ShoppingCart className="w-5 h-5" />} />
+        <Card className="mt-4 flex items-center justify-center py-12">
+          <div className="w-8 h-8 animate-spin rounded-full border-2 border-blue-500/30 border-t-blue-500" />
+        </Card>
+      </div>
+    );
+  }
+
+  if (!pdvActivo && !modoTodos) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Compras" subtitle="Selecciona un punto de venta" icon={<ShoppingCart className="w-5 h-5" />} />
+        <Card className="mt-4 flex flex-col items-center justify-center py-16 text-center">
+          <Store className="w-8 h-8 text-slate-500 mb-4" />
+          <h3 className="text-base font-semibold text-slate-100">Sin punto de venta</h3>
+          <p className="text-sm text-slate-400 mt-1 max-w-sm">
+            Selecciona un PDV en el sidebar para registrar compras en su inventario.
+          </p>
+        </Card>
+      </div>
+    );
   }
 
   return (
     <div className="animate-fade-in">
       <PageHeader
         title="Compras"
-        subtitle="Registro de compras a proveedores"
+        subtitle={pdvActivo?.nombre.replace(/^[^\s]+\s/, '') ?? 'Todos los puntos de venta'}
         icon={<ShoppingCart className="w-5 h-5" />}
         actions={
-          <Button leftIcon={<Plus className="w-4 h-4" />} onClick={openAdd}>
+          <Button leftIcon={<Plus className="w-4 h-4" />} onClick={openAdd} disabled={!pdvActivo}>
             Nueva compra
           </Button>
         }
@@ -212,13 +293,10 @@ export default function Compras() {
             </div>
             <div>
               <p className="text-xs text-slate-500 font-medium">Total compras</p>
-              <p className="text-xl font-semibold text-white mt-0.5">
-                {compras.length}
-              </p>
+              <p className="text-xl font-semibold text-white mt-0.5">{comprasPDV.length}</p>
             </div>
           </div>
         </Card>
-
         <Card padding="md">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center text-slate-300">
@@ -226,13 +304,10 @@ export default function Compras() {
             </div>
             <div>
               <p className="text-xs text-slate-500 font-medium">Artículos</p>
-              <p className="text-xl font-semibold text-white mt-0.5">
-                {totalItems}
-              </p>
+              <p className="text-xl font-semibold text-white mt-0.5">{totalItems}</p>
             </div>
           </div>
         </Card>
-
         <Card padding="md">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center text-slate-300">
@@ -240,9 +315,7 @@ export default function Compras() {
             </div>
             <div>
               <p className="text-xs text-slate-500 font-medium">Invertido</p>
-              <p className="text-xl font-semibold text-white mt-0.5">
-                {formatCurrency(totalCompras)} CUP
-              </p>
+              <p className="text-xl font-semibold text-white mt-0.5">{formatCurrency(totalCompras)} CUP</p>
             </div>
           </div>
         </Card>
@@ -251,7 +324,7 @@ export default function Compras() {
       {/* Search */}
       <div className="mt-6 max-w-md">
         <Input
-          placeholder="Buscar por proveedor, fecha o producto..."
+          placeholder="Buscar por proveedor o producto..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           leftIcon={<Search className="w-4 h-4" />}
@@ -271,56 +344,33 @@ export default function Compras() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-white/10 text-left">
-                  <th className="py-3 px-3 text-xs font-semibold text-slate-400">
-                    Fecha
-                  </th>
-                  <th className="py-3 px-3 text-xs font-semibold text-slate-400">
-                    Proveedor
-                  </th>
-                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-center">
-                    Artículos
-                  </th>
-                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-right">
-                    Total
-                  </th>
-                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-right">
-                    Acciones
-                  </th>
+                  <th className="py-3 px-3 text-xs font-semibold text-slate-400">Fecha</th>
+                  <th className="py-3 px-3 text-xs font-semibold text-slate-400">Proveedor</th>
+                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-center">Artículos</th>
+                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-right">Total</th>
+                  <th className="py-3 px-3 text-xs font-semibold text-slate-400 text-right">Acciones</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/10">
                 {filtered.map((compra) => (
-                  <tr
-                    key={compra.id}
-                    className="hover:bg-white/5 transition-colors duration-150"
-                  >
+                  <tr key={compra.id} className="hover:bg-white/5 transition-colors duration-150">
                     <td className="py-3 px-3">
                       <div className="flex items-center gap-2 text-slate-300">
                         <Calendar className="w-3.5 h-3.5 text-slate-500" />
-                        <span className="text-xs">
-                          {formatDate(compra.fecha)}
-                        </span>
+                        <span className="text-xs">{new Date(compra.fecha).toLocaleDateString('es')}</span>
                       </div>
                     </td>
                     <td className="py-3 px-3">
-                      <span className="text-sm font-medium text-slate-100">
-                        {compra.proveedor}
-                      </span>
+                      <span className="text-sm font-medium text-slate-100">{compra.proveedorNombre}</span>
                     </td>
                     <td className="py-3 px-3 text-center">
                       <Badge variant="default">{compra.items.length}</Badge>
                     </td>
                     <td className="py-3 px-3 text-right">
-                      <span className="text-sm font-semibold text-white">
-                        {formatCurrency(compra.total)} CUP
-                      </span>
+                      <span className="text-sm font-semibold text-white">{formatCurrency(compra.total)} CUP</span>
                     </td>
                     <td className="py-3 px-3 text-right">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setDetalleCompra(compra)}
-                      >
+                      <Button size="sm" variant="ghost" onClick={() => setDetalleCompra(compra)}>
                         Ver detalle
                       </Button>
                     </td>
@@ -335,71 +385,60 @@ export default function Compras() {
       {/* Nueva compra modal */}
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => !guardando && setModalOpen(false)}
         title="Nueva compra"
-        description="Registra una compra a un proveedor."
+        description={`Registrando en: ${pdvActivo?.nombre}`}
         size="lg"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setModalOpen(false)}>
+            <Button variant="ghost" onClick={() => setModalOpen(false)} disabled={guardando}>
               Cancelar
             </Button>
-            <Button onClick={saveCompra}>Registrar compra</Button>
+            <Button onClick={saveCompra} loading={guardando}>Registrar compra</Button>
           </>
         }
       >
         <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5">
-                Proveedor
-              </label>
-              <Select
-                value={proveedor}
-                onChange={(e) => setProveedor(e.target.value)}
-              >
-                <option value="">Selecciona un proveedor</option>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-1">
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">Proveedor *</label>
+              <Select value={proveedorId} onChange={(e) => setProveedorId(e.target.value)}>
+                <option value="">Selecciona...</option>
                 {proveedores.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
+                  <option key={p.id} value={p.id}>{p.nombre}</option>
                 ))}
               </Select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5">
-                Fecha
-              </label>
-              <Input
-                type="date"
-                value={fecha}
-                onChange={(e) => setFecha(e.target.value)}
-              />
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">Fecha</label>
+              <Input type="date" value={fecha} onChange={(e) => setFecha(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">Método de pago</label>
+              <Select value={metodoPago} onChange={(e) => setMetodoPago(e.target.value as MetodoPagoCompra)}>
+                <option value="efectivo">Efectivo</option>
+                <option value="transferencia">Transferencia</option>
+                <option value="tarjeta">Tarjeta</option>
+              </Select>
             </div>
           </div>
 
           {/* Add product */}
           <div className="rounded-lg border border-white/10 p-4 bg-slate-950/50">
-            <p className="text-xs font-semibold text-slate-300 mb-3">
-              Agregar producto
-            </p>
+            <p className="text-xs font-semibold text-slate-300 mb-3">Agregar producto al lote</p>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
               <div className="sm:col-span-6">
                 <Select
                   value={selProducto}
                   onChange={(e) => {
                     setSelProducto(e.target.value);
-                    const prod = mockProductos.find(
-                      (p) => p.id === e.target.value
-                    );
+                    const prod = productos.find((p) => p.id === Number(e.target.value));
                     if (prod) setSelCosto(String(prod.precioCompra));
                   }}
                 >
-                  <option value="">Selecciona un producto</option>
-                  {mockProductos.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.nombre}
-                    </option>
+                  <option value="">Selecciona producto</option>
+                  {productos.map((p) => (
+                    <option key={p.id} value={p.id}>{p.nombre} (Stock: {stockTotalProducto(p)})</option>
                   ))}
                 </Select>
               </div>
@@ -418,50 +457,33 @@ export default function Compras() {
                   min={0}
                   value={selCosto}
                   onChange={(e) => setSelCosto(e.target.value)}
-                  placeholder="Costo unit."
+                  placeholder="Costo"
                   leftIcon={<DollarSign className="w-4 h-4" />}
                 />
               </div>
               <div className="sm:col-span-1">
-                <Button
-                  variant="secondary"
-                  fullWidth
-                  onClick={addItem}
-                  aria-label="Agregar"
-                >
+                <Button variant="secondary" fullWidth onClick={addItem} aria-label="Agregar">
                   <Plus className="w-4 h-4" />
                 </Button>
               </div>
             </div>
           </div>
 
-          {formError && (
-            <p className="text-xs text-red-400">{formError}</p>
-          )}
+          {formError && <p className="text-xs text-red-400 font-medium">{formError}</p>}
 
           {/* Items list */}
           {items.length > 0 ? (
             <div className="rounded-lg border border-white/10 divide-y divide-white/10 overflow-hidden">
               {items.map((item, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between py-2.5 px-3 gap-3"
-                >
+                <div key={idx} className="flex items-center justify-between py-2.5 px-3 gap-3">
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-slate-100 truncate">
-                      {item.nombre}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {item.cantidad} x {formatCurrency(item.costo)} CUP
-                    </p>
+                    <p className="text-sm font-medium text-slate-100 truncate">{item.nombre}</p>
+                    <p className="text-xs text-slate-500 mt-0.5">{item.cantidad} x {formatCurrency(item.costo)} CUP</p>
                   </div>
-                  <span className="text-sm font-semibold text-white shrink-0">
-                    {formatCurrency(item.subtotal)} CUP
-                  </span>
+                  <span className="text-sm font-semibold text-white shrink-0">{formatCurrency(item.subtotal)} CUP</span>
                   <button
-                    onClick={() => removeItem(idx)}
+                    onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
                     className="text-slate-500 hover:text-red-400 transition-colors duration-150 p-1 shrink-0"
-                    aria-label="Quitar"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -469,17 +491,13 @@ export default function Compras() {
               ))}
             </div>
           ) : (
-            <p className="text-xs text-slate-500 text-center py-4">
-              No hay productos agregados
-            </p>
+            <p className="text-xs text-slate-500 text-center py-4">No hay productos agregados</p>
           )}
 
           {/* Total */}
           <div className="flex items-center justify-between rounded-lg bg-slate-800 border border-white/10 px-4 py-3">
-            <span className="text-sm font-medium text-slate-300">Total</span>
-            <span className="text-lg font-semibold text-white">
-              {formatCurrency(modalTotal)} CUP
-            </span>
+            <span className="text-sm font-medium text-slate-300">Total de compra</span>
+            <span className="text-lg font-semibold text-white">{formatCurrency(modalTotal)} CUP</span>
           </div>
         </div>
       </Modal>
@@ -490,56 +508,43 @@ export default function Compras() {
         onClose={() => setDetalleCompra(null)}
         title="Detalle de compra"
         size="md"
-        footer={
-          <Button variant="ghost" onClick={() => setDetalleCompra(null)}>
-            Cerrar
-          </Button>
-        }
+        footer={<Button variant="ghost" onClick={() => setDetalleCompra(null)}>Cerrar</Button>}
       >
         {detalleCompra && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <p className="text-xs text-slate-500 font-medium">Proveedor</p>
-                <p className="text-sm font-semibold text-white mt-0.5">
-                  {detalleCompra.proveedor}
-                </p>
+                <p className="text-sm font-semibold text-white mt-0.5">{detalleCompra.proveedorNombre}</p>
               </div>
               <div>
-                <p className="text-xs text-slate-500 font-medium">Fecha</p>
+                <p className="text-xs text-slate-500 font-medium">Fecha / Pago</p>
                 <p className="text-sm font-semibold text-white mt-0.5">
-                  {formatDate(detalleCompra.fecha)}
+                  {new Date(detalleCompra.fecha).toLocaleDateString('es')} · {detalleCompra.metodoPago}
                 </p>
               </div>
             </div>
 
             <div className="rounded-lg border border-white/10 divide-y divide-white/10 overflow-hidden">
               {detalleCompra.items.map((item, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between py-2.5 px-3 gap-3"
-                >
+                <div key={idx} className="flex items-center justify-between py-2.5 px-3 gap-3">
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-slate-100 truncate">
-                      {item.nombre}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {item.cantidad} x {formatCurrency(item.costo)} CUP
-                    </p>
+                    <p className="text-sm font-medium text-slate-100 truncate">{item.productoNombre}</p>
+                    <p className="text-xs text-slate-500 mt-0.5">{item.cantidad} x {formatCurrency(item.precioUnitario)} CUP</p>
                   </div>
-                  <span className="text-sm font-semibold text-white shrink-0">
-                    {formatCurrency(item.subtotal)} CUP
-                  </span>
+                  <span className="text-sm font-semibold text-white shrink-0">{formatCurrency(item.subtotal)} CUP</span>
                 </div>
               ))}
             </div>
 
             <div className="flex items-center justify-between rounded-lg bg-slate-800 border border-white/10 px-4 py-3">
               <span className="text-sm font-medium text-slate-300">Total</span>
-              <span className="text-lg font-semibold text-white">
-                {formatCurrency(detalleCompra.total)} CUP
-              </span>
+              <span className="text-lg font-semibold text-white">{formatCurrency(detalleCompra.total)} CUP</span>
             </div>
+
+            <p className="text-xs text-center text-slate-500">
+              Registrado por: {detalleCompra.registradoPor}
+            </p>
           </div>
         )}
       </Modal>

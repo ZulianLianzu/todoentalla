@@ -1,22 +1,23 @@
-import { useState, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Percent,
-  Download,
-  Calendar,
   TrendingUp,
   Users,
   DollarSign,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
-import { Card, Button, Badge, Select, EmptyState } from '@/components/ui';
+import { Card, Badge, Select, Button, EmptyState } from '@/components/ui';
 import { PageHeader } from '@/layout/PageHeader';
-import { formatCurrency, formatCurrencyWithSymbol } from '@/utils/format';
-import { mockUsuarios, mockVentas } from '@/mockData';
-import type { Venta } from '@/types';
+import { formatCurrency } from '@/utils/format';
+import { db } from '@/db';
+import type { Usuario, Venta } from '@/db';
+import { usePDV } from '@/contexts/PuntoDeVentaContext';
 
 type Periodo = 'hoy' | 'semana' | 'mes' | 'todo';
 
-interface ComisionVendedor {
-  id: string;
+interface ComisionRow {
+  id: number;
   nombre: string;
   rol: string;
   ventasCount: number;
@@ -26,154 +27,203 @@ interface ComisionVendedor {
 }
 
 export function Comisiones() {
+  const { pdvActivo, modoTodos } = usePDV();
   const [periodo, setPeriodo] = useState<Periodo>('mes');
 
-  const filtrarPorPeriodo = (ventas: Venta[]): Venta[] => {
-    if (periodo === 'todo') return ventas;
-    const ahora = new Date('2026-11-03');
+  const [usuarios, setUsuarios] = useState<Usuario[]>([]);
+  const [ventas, setVentas] = useState<Venta[]>([]);
+  const [cargando, setCargando] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // ===== CARGA (reutilizable) =====
+  const cargar = useCallback(async () => {
+    try {
+      setError(null);
+      const [usrs, vts] = await Promise.all([
+        db.usuarios.toArray(),
+        db.ventas.toArray(),
+      ]);
+      setUsuarios(usrs);
+      setVentas(vts);
+    } catch (e: any) {
+      console.error('[comisiones] Error cargando datos:', e);
+      setError(e?.message ?? 'No se pudieron cargar los datos');
+    } finally {
+      setCargando(false);
+    }
+  }, []);
+
+  useEffect(() => { cargar(); }, [cargar]);
+
+  // Refresco automático al volver a la pestaña/ventana
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') cargar();
+    };
+    window.addEventListener('focus', cargar);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', cargar);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [cargar]);
+
+  // Refresco al cambiar de PDV activo (por si se vendió en otro)
+  useEffect(() => { cargar(); }, [pdvActivo?.id, cargar]);
+
+  // ===== FILTROS =====
+  const ventasFiltradas = useMemo(() => {
+    let lista = ventas.filter((v) => v.estado === 'completada');
+
+    if (!modoTodos && pdvActivo?.id) {
+      lista = lista.filter((v) => v.puntoDeVentaId === pdvActivo.id);
+    }
+
+    if (periodo === 'todo') return lista;
+
+    const ahora = new Date();
     const inicio = new Date(ahora);
     if (periodo === 'hoy') {
       inicio.setHours(0, 0, 0, 0);
     } else if (periodo === 'semana') {
       inicio.setDate(ahora.getDate() - 7);
+      inicio.setHours(0, 0, 0, 0);
     } else if (periodo === 'mes') {
-      inicio.setMonth(ahora.getMonth());
       inicio.setDate(1);
       inicio.setHours(0, 0, 0, 0);
     }
-    return ventas.filter((v) => new Date(v.fecha) >= inicio && v.estado === 'completada');
-  };
 
-  const ventasFiltradas = useMemo(
-    () => filtrarPorPeriodo(mockVentas),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [periodo]
-  );
-
-  const comisiones: ComisionVendedor[] = useMemo(() => {
-    return mockUsuarios.map((usuario) => {
-      const ventasVendedor = ventasFiltradas.filter((v) => v.vendedorId === usuario.id);
-      const totalVendido = ventasVendedor.reduce((s, v) => s + v.total, 0);
-      const comisionMonto = Math.round(
-        (totalVendido * usuario.comisionPorcentaje) / 100
-      );
-      return {
-        id: usuario.id,
-        nombre: usuario.nombre,
-        rol: usuario.rol,
-        ventasCount: ventasVendedor.length,
-        totalVendido,
-        comisionPorcentaje: usuario.comisionPorcentaje,
-        comisionMonto,
-      };
+    const inicioMs = inicio.getTime();
+    return lista.filter((v) => {
+      const fecha = v.fecha instanceof Date ? v.fecha : new Date(v.fecha);
+      return fecha.getTime() >= inicioMs;
     });
-  }, [ventasFiltradas]);
+  }, [ventas, periodo, pdvActivo, modoTodos]);
 
-  const vendedoresConComision = comisiones.filter((c) => c.comisionPorcentaje > 0);
-  const totalComisiones = vendedoresConComision.reduce((s, c) => s + c.comisionMonto, 0);
+  // ===== CÁLCULO DE COMISIONES (O(N+M)) =====
+  const comisiones: ComisionRow[] = useMemo(() => {
+    // 1) Agrupar ventas por vendedor en una sola pasada
+    const statsPorVendedor = new Map<number, { count: number; total: number }>();
+    for (const v of ventasFiltradas) {
+      const prev = statsPorVendedor.get(v.vendedorId) ?? { count: 0, total: 0 };
+      prev.count += 1;
+      prev.total += v.total;
+      statsPorVendedor.set(v.vendedorId, prev);
+    }
+
+    // 2) Construir filas para cada usuario no-admin
+    return usuarios
+      .filter((u) => u.rol !== 'admin' && u.id !== undefined)
+      .map((u) => {
+        const stats = statsPorVendedor.get(u.id!) ?? { count: 0, total: 0 };
+        const pct = u.comisionPorcentaje ?? 0;
+        // Comisión con redondeo a 2 decimales (centavos)
+        const comisionMonto = Math.round(stats.total * pct) / 100;
+        return {
+          id: u.id!,
+          nombre: u.nombre,
+          rol: u.rol,
+          ventasCount: stats.count,
+          totalVendido: stats.total,
+          comisionPorcentaje: pct,
+          comisionMonto,
+        };
+      })
+      .sort((a, b) => b.totalVendido - a.totalVendido);
+  }, [ventasFiltradas, usuarios]);
+
+  const totalComisiones = comisiones.reduce((s, c) => s + c.comisionMonto, 0);
   const totalVendido = comisiones.reduce((s, c) => s + c.totalVendido, 0);
   const totalVentas = comisiones.reduce((s, c) => s + c.ventasCount, 0);
 
   const rolLabel: Record<string, string> = {
-    admin: 'Administrador',
-    jefe: 'Jefe',
-    vendedor: 'Vendedor',
+    admin: 'Administrador', jefe: 'Jefe', vendedor: 'Vendedor',
   };
+
+  // ===== RENDER =====
+  if (cargando) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Comisiones" subtitle="Cargando…" icon={<Percent className="w-5 h-5" />} />
+        <Card className="mt-4 flex items-center justify-center py-12">
+          <div className="w-8 h-8 animate-spin rounded-full border-2 border-blue-500/30 border-t-blue-500" />
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="animate-fade-in">
       <PageHeader
         title="Comisiones"
-        subtitle="Reporte de comisiones por vendedor"
+        subtitle={`${pdvActivo?.nombre.replace(/^[^\s]+\s/, '') ?? 'Todos los PDV'} — Reporte por vendedor`}
         icon={<Percent className="w-5 h-5" />}
         actions={
           <>
-            <Select
-              value={periodo}
-              onChange={(e) => setPeriodo(e.target.value as Periodo)}
-              className="sm:w-40"
-            >
+            <Button variant="ghost" size="sm" onClick={cargar} leftIcon={<RefreshCw className="w-4 h-4" />}>
+              Refrescar
+            </Button>
+            <Select value={periodo} onChange={(e) => setPeriodo(e.target.value as Periodo)}>
               <option value="hoy">Hoy</option>
-              <option value="semana">Esta semana</option>
+              <option value="semana">Últimos 7 días</option>
               <option value="mes">Este mes</option>
               <option value="todo">Todo el tiempo</option>
             </Select>
-            <Button
-              variant="secondary"
-              size="sm"
-              leftIcon={<Download className="w-4 h-4" />}
-            >
-              Exportar
-            </Button>
           </>
         }
       />
 
-      {/* Resumen */}
+      {error && (
+        <Card className="mt-4">
+          <div className="flex items-center gap-2 text-sm text-red-400">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="flex-1">{error}</span>
+            <Button size="sm" variant="ghost" onClick={cargar}>Reintentar</Button>
+          </div>
+        </Card>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
         <Card>
           <div className="flex items-center gap-3 mb-2">
-            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center">
-              <TrendingUp className="w-5 h-5 text-slate-400" />
-            </div>
+            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center"><TrendingUp className="w-5 h-5 text-slate-400" /></div>
             <span className="text-xs text-slate-400">Total vendido</span>
           </div>
-          <p className="text-xl font-semibold text-white tabular-nums">
-            {formatCurrency(totalVendido)}
-          </p>
+          <p className="text-xl font-semibold text-white tabular-nums">{formatCurrency(totalVendido)}</p>
         </Card>
         <Card>
           <div className="flex items-center gap-3 mb-2">
-            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center">
-              <Users className="w-5 h-5 text-slate-400" />
-            </div>
+            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center"><Users className="w-5 h-5 text-slate-400" /></div>
             <span className="text-xs text-slate-400">Ventas realizadas</span>
           </div>
           <p className="text-xl font-semibold text-white tabular-nums">{totalVentas}</p>
         </Card>
         <Card>
           <div className="flex items-center gap-3 mb-2">
-            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center">
-              <DollarSign className="w-5 h-5 text-emerald-400" />
-            </div>
+            <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center"><DollarSign className="w-5 h-5 text-emerald-400" /></div>
             <span className="text-xs text-slate-400">Total comisiones</span>
           </div>
-          <p className="text-xl font-semibold text-white tabular-nums">
-            {formatCurrency(totalComisiones)}
-          </p>
+          <p className="text-xl font-semibold text-white tabular-nums">{formatCurrency(totalComisiones)}</p>
         </Card>
       </div>
 
-      {/* Tabla de comisiones */}
       <Card className="mt-4" padding="sm">
         {comisiones.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full">
               <thead>
                 <tr className="border-b border-white/10">
-                  <th className="text-left text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Vendedor
-                  </th>
-                  <th className="text-left text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Rol
-                  </th>
-                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Ventas
-                  </th>
-                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Total vendido
-                  </th>
-                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Comisión %
-                  </th>
-                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">
-                    Comisión
-                  </th>
+                  <th className="text-left text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Vendedor</th>
+                  <th className="text-left text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Rol</th>
+                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Ventas</th>
+                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Total vendido</th>
+                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Comisión %</th>
+                  <th className="text-right text-xs font-medium text-slate-500 uppercase tracking-wider py-3 px-3">Comisión</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
                 {comisiones.map((c) => (
-                  <tr key={c.id} className="hover:bg-white/5 transition-colors duration-100">
+                  <tr key={c.id} className="hover:bg-white/5 transition-colors">
                     <td className="py-3 px-3">
                       <div className="flex items-center gap-3">
                         <div className="w-9 h-9 rounded-lg bg-slate-800 border border-white/10 flex items-center justify-center text-sm font-semibold text-slate-300 shrink-0">
@@ -183,27 +233,11 @@ export function Comisiones() {
                       </div>
                     </td>
                     <td className="py-3 px-3">
-                      <Badge
-                        variant={
-                          c.rol === 'admin'
-                            ? 'info'
-                            : c.rol === 'jefe'
-                              ? 'warning'
-                              : 'default'
-                        }
-                      >
-                        {rolLabel[c.rol]}
-                      </Badge>
+                      <Badge variant={c.rol === 'jefe' ? 'warning' : 'default'}>{rolLabel[c.rol] ?? c.rol}</Badge>
                     </td>
-                    <td className="py-3 px-3 text-right text-sm text-slate-300 tabular-nums">
-                      {c.ventasCount}
-                    </td>
-                    <td className="py-3 px-3 text-right text-sm text-slate-300 tabular-nums">
-                      {formatCurrency(c.totalVendido)}
-                    </td>
-                    <td className="py-3 px-3 text-right text-sm text-slate-400 tabular-nums">
-                      {c.comisionPorcentaje}%
-                    </td>
+                    <td className="py-3 px-3 text-right text-sm text-slate-300 tabular-nums">{c.ventasCount}</td>
+                    <td className="py-3 px-3 text-right text-sm text-slate-300 tabular-nums">{formatCurrency(c.totalVendido)}</td>
+                    <td className="py-3 px-3 text-right text-sm text-slate-400 tabular-nums">{c.comisionPorcentaje}%</td>
                     <td className="py-3 px-3 text-right text-sm font-semibold text-emerald-400 tabular-nums">
                       {formatCurrency(c.comisionMonto)}
                     </td>
@@ -212,15 +246,9 @@ export function Comisiones() {
               </tbody>
               <tfoot>
                 <tr className="border-t border-white/10">
-                  <td colSpan={2} className="py-3 px-3 text-sm font-semibold text-white">
-                    Total
-                  </td>
-                  <td className="py-3 px-3 text-right text-sm font-semibold text-white tabular-nums">
-                    {totalVentas}
-                  </td>
-                  <td className="py-3 px-3 text-right text-sm font-semibold text-white tabular-nums">
-                    {formatCurrency(totalVendido)}
-                  </td>
+                  <td colSpan={2} className="py-3 px-3 text-sm font-semibold text-white">Total</td>
+                  <td className="py-3 px-3 text-right text-sm font-semibold text-white tabular-nums">{totalVentas}</td>
+                  <td className="py-3 px-3 text-right text-sm font-semibold text-white tabular-nums">{formatCurrency(totalVendido)}</td>
                   <td className="py-3 px-3" />
                   <td className="py-3 px-3 text-right text-sm font-semibold text-emerald-400 tabular-nums">
                     {formatCurrency(totalComisiones)}
@@ -232,16 +260,17 @@ export function Comisiones() {
         ) : (
           <EmptyState
             icon={<Percent className="w-6 h-6" />}
-            title="No hay datos"
-            description="No se encontraron ventas en el período seleccionado"
+            title="Sin datos de comisiones"
+            description={
+              usuarios.length === 0
+                ? 'No hay usuarios registrados en el sistema.'
+                : usuarios.every((u) => u.rol === 'admin')
+                  ? 'Solo hay administradores. Crea vendedores o jefes para ver comisiones.'
+                  : 'No se encontraron ventas completadas en el período.'
+            }
           />
         )}
       </Card>
-
-      <p className="text-xs text-slate-500 mt-3 flex items-center gap-1.5">
-        <Calendar className="w-3.5 h-3.5" />
-        Las comisiones se calculan como: total vendido x porcentaje de comisión / 100
-      </p>
     </div>
   );
 }

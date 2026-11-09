@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   Store,
   Plus,
@@ -9,21 +9,34 @@ import {
   Percent,
   Package,
   Check,
-  X,
   Layers,
+  AlertTriangle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { Card, Button, Badge, Input, Modal, EmptyState } from '@/components/ui';
 import { PageHeader } from '@/layout/PageHeader';
-import { mockPuntosDeVenta, mockCategorias, mockProductos } from '@/mockData';
-import type { PuntoDeVenta } from '@/types';
+import { db } from '@/db';
+import type { PuntoDeVenta, Usuario } from '@/db';
+import { toast } from '@/utils/toast';
+import { registrarLog } from '@/utils/logger';
 
-export function PuntosDeVenta() {
-  const [puntos, setPuntos] = useState<PuntoDeVenta[]>(mockPuntosDeVenta);
+interface PuntosDeVentaProps {
+  usuarioActual: Usuario;
+}
+
+export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
+  const [puntos, setPuntos] = useState<PuntoDeVenta[]>([]);
+  const [categorias, setCategorias] = useState<any[]>([]);
+  const [productos, setProductos] = useState<any[]>([]);
+  const [cargando, setCargando] = useState(true);
+
   const [modalOpen, setModalOpen] = useState(false);
-  const [editId, setEditId] = useState<string | null>(null);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [editId, setEditId] = useState<number | null>(null);
+  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [guardando, setGuardando] = useState(false);
+
   const [vistaConsolidada, setVistaConsolidada] = useState(false);
+
   const [form, setForm] = useState({
     nombre: '',
     direccion: '',
@@ -32,6 +45,29 @@ export function PuntosDeVenta() {
     activo: true,
   });
 
+  // ===== CARGA =====
+  const recargar = async () => {
+    try {
+      const [pdvs, cats, prods] = await Promise.all([
+        db.puntosDeVenta.toArray(),
+        db.categorias.toArray(),
+        db.productos.toArray(),
+      ]);
+      setPuntos(pdvs);
+      setCategorias(cats);
+      setProductos(prods);
+    } catch (e) {
+      console.error('[pdv] Error:', e);
+      toast.error('Error al cargar datos');
+    }
+  };
+
+  useEffect(() => {
+    setCargando(true);
+    recargar().finally(() => setCargando(false));
+  }, []);
+
+  // ===== HANDLERS =====
   const abrirNuevo = () => {
     setEditId(null);
     setForm({ nombre: '', direccion: '', telefono: '', impuestoPorcentaje: '10', activo: true });
@@ -39,70 +75,120 @@ export function PuntosDeVenta() {
   };
 
   const abrirEditar = (pdv: PuntoDeVenta) => {
-    setEditId(pdv.id);
+    setEditId(pdv.id!);
     setForm({
       nombre: pdv.nombre,
-      direccion: pdv.direccion,
-      telefono: pdv.telefono,
-      impuestoPorcentaje: String(pdv.impuestoPorcentaje),
+      direccion: pdv.direccion ?? '',
+      telefono: pdv.telefono ?? '',
+      impuestoPorcentaje: String(pdv.impuestoPorcentaje ?? 0),
       activo: pdv.activo,
     });
     setModalOpen(true);
   };
 
-  const guardar = () => {
-    if (!form.nombre.trim()) return;
-    if (editId) {
-      setPuntos((prev) =>
-        prev.map((p) =>
-          p.id === editId
-            ? {
-                ...p,
-                nombre: form.nombre,
-                direccion: form.direccion,
-                telefono: form.telefono,
-                impuestoPorcentaje: parseFloat(form.impuestoPorcentaje) || 0,
-                activo: form.activo,
-              }
-            : p
-        )
-      );
-    } else {
-      const nuevo: PuntoDeVenta = {
-        id: `pdv-${Date.now()}`,
-        nombre: form.nombre,
-        direccion: form.direccion,
-        telefono: form.telefono,
-        icono: 'Store',
-        activo: form.activo,
+  const guardar = async () => {
+    if (!form.nombre.trim()) {
+      toast.warn('Nombre requerido');
+      return;
+    }
+    setGuardando(true);
+    try {
+      const data = {
+        nombre: form.nombre.trim(),
+        direccion: form.direccion.trim(),
+        telefono: form.telefono.trim(),
         impuestoPorcentaje: parseFloat(form.impuestoPorcentaje) || 0,
+        activo: form.activo,
       };
-      setPuntos((prev) => [...prev, nuevo]);
+
+      if (editId) {
+        await db.puntosDeVenta.update(editId, data);
+        await registrarLog('pdv_editado', `PDV editado: ${data.nombre}`, {
+          usuarioId: usuarioActual.id,
+          usuarioNombre: usuarioActual.nombre,
+        });
+        toast.ok('PDV actualizado', data.nombre);
+      } else {
+        await db.puntosDeVenta.add({
+          ...data,
+          icono: '🏪',
+          creadoEn: new Date(),
+        });
+        await registrarLog('pdv_creado', `PDV creado: ${data.nombre}`, {
+          usuarioId: usuarioActual.id,
+          usuarioNombre: usuarioActual.nombre,
+        });
+        toast.ok('PDV creado', data.nombre);
+      }
+
+      await recargar();
+      setModalOpen(false);
+    } catch (e: any) {
+      toast.error('Error al guardar', e?.message);
+    } finally {
+      setGuardando(false);
     }
-    setModalOpen(false);
   };
 
-  const eliminar = () => {
-    if (deleteId) {
-      setPuntos((prev) => prev.filter((p) => p.id !== deleteId));
+  const eliminar = async () => {
+    if (!deleteId) return;
+    try {
+      const pdv = puntos.find(p => p.id === deleteId);
+      if (!pdv) return;
+
+      // Bloquear si tiene ventas asociadas
+      const ventas = await db.ventas.where('puntoDeVentaId').equals(deleteId).count();
+      if (ventas > 0) {
+        toast.error('No se puede eliminar', `Este PDV tiene ${ventas} ventas registradas.`);
+        setDeleteId(null);
+        return;
+      }
+
+      await db.puntosDeVenta.delete(deleteId);
+      await registrarLog('pdv_eliminado', `PDV eliminado: ${pdv.nombre}`, {
+        usuarioId: usuarioActual.id,
+        usuarioNombre: usuarioActual.nombre,
+      });
+      toast.ok('PDV eliminado');
+      await recargar();
       setDeleteId(null);
+    } catch (e: any) {
+      toast.error('Error al eliminar', e?.message);
     }
   };
 
-  const toggleActivo = (id: string) => {
-    setPuntos((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, activo: !p.activo } : p))
-    );
+  const toggleActivo = async (pdv: PuntoDeVenta) => {
+    try {
+      await db.puntosDeVenta.update(pdv.id!, { activo: !pdv.activo });
+      toast.ok(!pdv.activo ? 'PDV activado' : 'PDV desactivado', pdv.nombre);
+      await recargar();
+    } catch (e: any) {
+      toast.error('Error al cambiar estado', e?.message);
+    }
   };
 
-  const getProductosCount = (pdvId: string) =>
-    mockProductos.filter((p) => p.puntoDeVentaId === pdvId).length;
-  const getCategoriasCount = (pdvId: string) =>
-    mockCategorias.filter((c) => c.puntoDeVentaId === pdvId).length;
+  const getProductosCount = (pdvId: number) =>
+    productos.filter((p) => p.puntoDeVentaId === pdvId).length;
 
+  const getCategoriasCount = (pdvId: number) =>
+    categorias.filter((c) => c.puntoDeVentaId === pdvId).length;
+
+  if (cargando) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Puntos de Venta" subtitle="Cargando…" icon={<Store className="w-5 h-5" />} />
+        <Card className="mt-4 flex items-center justify-center py-12">
+          <div className="w-8 h-8 animate-spin rounded-full border-2 border-blue-500/30 border-t-blue-500" />
+        </Card>
+      </div>
+    );
+  }
+
+  // ===== VISTA CONSOLIDADA =====
   if (vistaConsolidada) {
-    const totalProductos = puntos.reduce((s, p) => s + getProductosCount(p.id), 0);
-    const totalCategorias = puntos.reduce((s, p) => s + getCategoriasCount(p.id), 0);
+    const totalProductos = puntos.reduce((s, p) => s + getProductosCount(p.id!), 0);
+    const totalCategorias = puntos.reduce((s, p) => s + getCategoriasCount(p.id!), 0);
+
     return (
       <div className="animate-fade-in">
         <PageHeader
@@ -176,7 +262,7 @@ export function PuntosDeVenta() {
                   <div>
                     <p className="text-sm font-medium text-slate-100">{pdv.nombre}</p>
                     <p className="text-xs text-slate-500">
-                      {getProductosCount(pdv.id)} productos · {getCategoriasCount(pdv.id)} categorías
+                      {getProductosCount(pdv.id!)} productos · {getCategoriasCount(pdv.id!)} categorías
                     </p>
                   </div>
                 </div>
@@ -194,6 +280,7 @@ export function PuntosDeVenta() {
     );
   }
 
+  // ===== VISTA INDIVIDUAL =====
   return (
     <div className="animate-fade-in">
       <PageHeader
@@ -221,8 +308,8 @@ export function PuntosDeVenta() {
         {puntos.map((pdv) => (
           <Card key={pdv.id} hoverable className="flex flex-col">
             <div className="flex items-start justify-between mb-4">
-              <div className="w-11 h-11 rounded-xl bg-slate-800 border border-white/10 flex items-center justify-center">
-                <Store className="w-6 h-6 text-slate-300" />
+              <div className="w-11 h-11 rounded-xl bg-slate-800 border border-white/10 flex items-center justify-center text-2xl">
+                {pdv.icono || '🏪'}
               </div>
               <Badge variant={pdv.activo ? 'success' : 'danger'} dot>
                 {pdv.activo ? 'Activo' : 'Inactivo'}
@@ -242,18 +329,18 @@ export function PuntosDeVenta() {
               </div>
               <div className="flex items-center gap-2">
                 <Percent className="w-4 h-4 text-slate-500 shrink-0" />
-                <span>Impuesto: {pdv.impuestoPorcentaje}%</span>
+                <span>Impuesto: {pdv.impuestoPorcentaje || 0}%</span>
               </div>
             </div>
 
             <div className="flex items-center gap-4 mt-4 pt-4 border-t border-white/10">
               <div className="flex items-center gap-1.5 text-xs text-slate-400">
                 <Package className="w-3.5 h-3.5" />
-                <span>{getProductosCount(pdv.id)} productos</span>
+                <span>{getProductosCount(pdv.id!)} productos</span>
               </div>
               <div className="flex items-center gap-1.5 text-xs text-slate-400">
                 <Layers className="w-3.5 h-3.5" />
-                <span>{getCategoriasCount(pdv.id)} categorías</span>
+                <span>{getCategoriasCount(pdv.id!)} categorías</span>
               </div>
             </div>
 
@@ -270,7 +357,7 @@ export function PuntosDeVenta() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => toggleActivo(pdv.id)}
+                onClick={() => toggleActivo(pdv)}
                 className={cn(pdv.activo ? 'text-emerald-400' : 'text-slate-400')}
               >
                 {pdv.activo ? 'Desactivar' : 'Activar'}
@@ -278,7 +365,7 @@ export function PuntosDeVenta() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setDeleteId(pdv.id)}
+                onClick={() => setDeleteId(pdv.id!)}
                 className="text-slate-500 hover:text-red-400"
               >
                 <Trash2 className="w-4 h-4" />
@@ -306,15 +393,15 @@ export function PuntosDeVenta() {
       {/* Modal crear/editar */}
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => !guardando && setModalOpen(false)}
         title={editId ? 'Editar punto de venta' : 'Nuevo punto de venta'}
         description="Configura los datos básicos de la sucursal"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setModalOpen(false)}>
+            <Button variant="ghost" onClick={() => setModalOpen(false)} disabled={guardando}>
               Cancelar
             </Button>
-            <Button onClick={guardar} disabled={!form.nombre.trim()} leftIcon={<Check className="w-4 h-4" />}>
+            <Button onClick={guardar} disabled={!form.nombre.trim() || guardando} loading={guardando} leftIcon={!guardando && <Check className="w-4 h-4" />}>
               {editId ? 'Guardar cambios' : 'Crear PDV'}
             </Button>
           </>
@@ -386,23 +473,21 @@ export function PuntosDeVenta() {
         open={deleteId !== null}
         onClose={() => setDeleteId(null)}
         title="Eliminar punto de venta"
-        description="Esta acción no se puede deshacer"
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleteId(null)}>
-              Cancelar
-            </Button>
-            <Button variant="danger" onClick={eliminar} leftIcon={<Trash2 className="w-4 h-4" />}>
-              Eliminar
-            </Button>
+            <Button variant="ghost" onClick={() => setDeleteId(null)}>Cancelar</Button>
+            <Button variant="danger" onClick={eliminar} leftIcon={<Trash2 className="w-4 h-4" />}>Eliminar</Button>
           </>
         }
       >
-        <p className="text-sm text-slate-400">
-          ¿Seguro que deseas eliminar este punto de venta? Se perderán todas las configuraciones
-          asociadas.
-        </p>
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+          <p className="text-sm text-slate-400">
+            ¿Seguro que deseas eliminar este punto de venta? Esta acción no se puede deshacer.
+            <strong className="text-slate-200"> Si tiene ventas asociadas, no se podrá eliminar.</strong>
+          </p>
+        </div>
       </Modal>
     </div>
   );

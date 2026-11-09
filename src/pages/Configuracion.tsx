@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   Settings,
   Palette,
@@ -24,6 +24,14 @@ import {
   Bot,
   Image as ImageIcon,
   RefreshCw,
+  Battery,
+  Receipt,
+  Volume2,
+  Vibrate,
+  KeyRound,
+  Crown,
+  Hourglass,
+  Info,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { Card, Button, Badge, Input, Select, Modal } from '@/components/ui';
@@ -31,6 +39,8 @@ import { PageHeader } from '@/layout/PageHeader';
 
 import { db } from '@/db';
 import type { Usuario } from '@/db';
+import { activarLicencia, obtenerInfoLicencia } from '@/utils/trialUtils';
+import { useBateria } from '@/hooks/useBateria';
 import {
   cargarPreferencias,
   guardarPreferencias,
@@ -50,8 +60,10 @@ import { mergeBackup } from '@/utils/mergeBackup';
 import { navSections } from '@/layout/navConfig';
 
 type Seccion =
+  | 'licencia'
   | 'tema'
   | 'general'
+  | 'venta'
   | 'confirmaciones'
   | 'seguridad'
   | 'kiosco'
@@ -94,6 +106,8 @@ const PIN_LONGITUDES: { id: PinLongitud; label: string }[] = [
   { id: 6, label: '6 dígitos' },
   { id: 8, label: '8 dígitos' },
 ];
+
+const MONEDAS_RAPIDAS = ['$', 'CUP', 'USD', 'EUR', 'MLC'];
 
 const COLORES_KIOSCO = [
   { id: 'blue', hex: '#2563eb', label: 'Azul' },
@@ -148,6 +162,14 @@ function comprimirImagen(file: File, maxSize: number, calidad: number): Promise<
   });
 }
 
+function formatearCodigo(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const body = clean.startsWith('CC') ? clean.slice(2) : clean;
+  const bloques = body.slice(0, 16).match(/.{1,4}/g) ?? [];
+  const base = bloques.join('-');
+  return clean.startsWith('CC') ? (base ? `CC-${base}` : 'CC') : base;
+}
+
 export function Configuracion({ usuarioActual }: ConfiguracionProps) {
   const [seccion, setSeccion] = useState<Seccion>('tema');
   const [prefs, setPrefs] = useState<Preferencias>(PREFERENCIAS_DEFAULT);
@@ -155,27 +177,50 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
   const [guardando, setGuardando] = useState(false);
   const [guardado, setGuardado] = useState(false);
 
+  // Licencia
+  const [esMaster, setEsMaster] = useState(false);
+  const [yaActivada, setYaActivada] = useState(false);
+  const [diasRestantes, setDiasRestantes] = useState(15);
+  const [codigo, setCodigo] = useState('');
+  const [activando, setActivando] = useState(false);
+  const [msgActivacion, setMsgActivacion] = useState<{ tipo: 'ok' | 'error'; texto: string } | null>(null);
+
+  // PIN maestro
   const [pinMaestroInput, setPinMaestroInput] = useState('');
+
+  // Kiosco logo
   const [subiendoLogo, setSubiendoLogo] = useState(false);
   const [urlLogoInput, setUrlLogoInput] = useState('');
 
+  // Backup
   const [modalBorrar, setModalBorrar] = useState(false);
   const [msgBackup, setMsgBackup] = useState<{ tipo: 'ok' | 'error' | 'info'; texto: string } | null>(null);
   const [exportando, setExportando] = useState(false);
   const [importando, setImportando] = useState(false);
+  const [confirmarResetPrefs, setConfirmarResetPrefs] = useState(false);
+
+  // Modo ahorro
+  const bateria = useBateria();
+  const [ahorroManual, setAhorroManual] = useState(() => {
+    try { return localStorage.getItem('cc.modo-ahorro-manual') === '1'; } catch { return false; }
+  });
 
   const esAdminOJefe = usuarioActual.rol === 'admin' || usuarioActual.rol === 'jefe';
 
-  // Cargar preferencias al montar
+  // Cargar preferencias + licencia
   useEffect(() => {
     cargarPreferencias().then((p) => {
       setPrefs(p);
       setPinMaestroInput(p.pinMaestro || '');
       setCargando(false);
     });
+    obtenerInfoLicencia().then((info) => {
+      setEsMaster(info.esMaster);
+      setYaActivada(info.activa);
+      setDiasRestantes(info.diasRestantes);
+    });
   }, []);
 
-  // Actualizar preferencias
   const actualizarPref = async <K extends keyof Preferencias>(clave: K, valor: Preferencias[K]) => {
     const nuevo = { ...prefs, [clave]: valor };
     setPrefs(nuevo);
@@ -197,6 +242,16 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
     valor: Preferencias['kiosco'][K]
   ) => {
     actualizarPref('kiosco', { ...prefs.kiosco, [clave]: valor });
+  };
+
+  // Modo ahorro manual
+  const toggleAhorroManual = () => {
+    const nuevo = !ahorroManual;
+    setAhorroManual(nuevo);
+    try {
+      localStorage.setItem('cc.modo-ahorro-manual', nuevo ? '1' : '0');
+      window.dispatchEvent(new Event('cc-ahorro-cambiado'));
+    } catch { /* noop */ }
   };
 
   // PIN maestro
@@ -245,6 +300,24 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
     if (!val) return;
     await actualizarKiosco('logoUrl', val);
     setUrlLogoInput('');
+  };
+
+  // Licencia
+  const manejarActivacion = async () => {
+    if (!codigo.trim()) {
+      setMsgActivacion({ tipo: 'error', texto: 'Introduce un código' });
+      return;
+    }
+    setActivando(true);
+    setMsgActivacion(null);
+    const res = await activarLicencia(codigo);
+    setActivando(false);
+    if (res.ok) {
+      setMsgActivacion({ tipo: 'ok', texto: '¡Licencia activada! Recargando…' });
+      setTimeout(() => window.location.reload(), 1200);
+    } else {
+      setMsgActivacion({ tipo: 'error', texto: res.error ?? 'Código inválido' });
+    }
   };
 
   // Backup
@@ -396,11 +469,25 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
   };
 
   const resetPrefs = async () => {
-    if (!confirm('¿Restaurar todas las preferencias por defecto? Se perderán tus ajustes actuales.')) return;
+    if (!confirmarResetPrefs) { setConfirmarResetPrefs(true); return; }
     const def = await resetearPreferencias();
     setPrefs(def);
     aplicarPreferenciasVisuales(def);
+    setConfirmarResetPrefs(false);
     alert('✅ Preferencias restauradas');
+  };
+
+  const resetTotal = async () => {
+    if (!confirm('⚠️⚠️ RESET TOTAL\n\nBorra TODO: base de datos, trial y licencia.\n\n¿Continuar?')) return;
+    try {
+      await db.close();
+      await db.delete();
+      localStorage.clear();
+      sessionStorage.clear();
+      window.location.reload();
+    } catch {
+      alert('❌ Error al resetear.');
+    }
   };
 
   const guardarManual = async () => {
@@ -411,6 +498,26 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
     setGuardando(false);
     setTimeout(() => setGuardado(false), 2000);
   };
+
+  const tabItems = useMemo(() => {
+    const base: { id: Seccion; label: string; icon: React.ReactNode }[] = [
+      { id: 'licencia', label: 'Licencia', icon: <KeyRound className="w-4 h-4" /> },
+      { id: 'tema', label: 'Tema', icon: <Palette className="w-4 h-4" /> },
+      { id: 'general', label: 'General', icon: <Settings className="w-4 h-4" /> },
+      { id: 'venta', label: 'Venta', icon: <Receipt className="w-4 h-4" /> },
+      { id: 'confirmaciones', label: 'Confirmar', icon: <CheckCircle className="w-4 h-4" /> },
+      { id: 'seguridad', label: 'Seguridad', icon: <ShieldCheck className="w-4 h-4" /> },
+      { id: 'kiosco', label: 'Kiosco', icon: <Monitor className="w-4 h-4" /> },
+    ];
+    if (esAdminOJefe) {
+      base.push(
+        { id: 'permisos', label: 'Permisos', icon: <Eye className="w-4 h-4" /> },
+        { id: 'menu', label: 'Menú', icon: <Menu className="w-4 h-4" /> },
+      );
+    }
+    base.push({ id: 'backup', label: 'Backup', icon: <Database className="w-4 h-4" /> });
+    return base;
+  }, [esAdminOJefe]);
 
   // ===== RENDER =====
   if (cargando) {
@@ -426,19 +533,30 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
     );
   }
 
-  const tabItems = [
-    { id: 'tema' as Seccion, label: 'Tema', icon: <Palette className="w-4 h-4" /> },
-    { id: 'general' as Seccion, label: 'General', icon: <Settings className="w-4 h-4" /> },
-    { id: 'confirmaciones' as Seccion, label: 'Confirmar', icon: <CheckCircle className="w-4 h-4" /> },
-    { id: 'seguridad' as Seccion, label: 'Seguridad', icon: <ShieldCheck className="w-4 h-4" /> },
-    { id: 'kiosco' as Seccion, label: 'Kiosco', icon: <Monitor className="w-4 h-4" /> },
-    { id: 'permisos' as Seccion, label: 'Permisos', icon: <Eye className="w-4 h-4" /> },
-    { id: 'menu' as Seccion, label: 'Menú', icon: <Menu className="w-4 h-4" /> },
-    { id: 'backup' as Seccion, label: 'Backup', icon: <Database className="w-4 h-4" /> },
-  ];
-
   // Items del menú para la sección "Menu oculto"
   const todosLosItems = navSections.flatMap((sec) => sec.items);
+
+  // Estado de licencia
+  const estadoLic = (() => {
+    if (esMaster) return {
+      icon: <Crown className="w-6 h-6" />,
+      titulo: 'Instalación Master',
+      desc: 'Esta instalación es del desarrollador.',
+      color: 'bg-violet-500/20 text-violet-300',
+    };
+    if (yaActivada) return {
+      icon: <CheckCircle className="w-6 h-6" />,
+      titulo: 'Licencia Activa',
+      desc: 'Tu licencia está activada permanentemente.',
+      color: 'bg-emerald-500/20 text-emerald-300',
+    };
+    return {
+      icon: <Hourglass className="w-6 h-6" />,
+      titulo: 'Prueba Gratuita',
+      desc: `Te quedan ${diasRestantes} día${diasRestantes !== 1 ? 's' : ''} de prueba.`,
+      color: 'bg-amber-500/20 text-amber-300',
+    };
+  })();
 
   return (
     <div className="animate-fade-in">
@@ -485,6 +603,51 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
 
         {/* Contenido */}
         <div className="lg:col-span-3 space-y-4">
+          {/* ===== LICENCIA ===== */}
+          {seccion === 'licencia' && (
+            <Card>
+              <h3 className="text-sm font-semibold text-white mb-1">Licencia</h3>
+              <p className="text-xs text-slate-500 mb-4">Estado y activación</p>
+
+              <div className={cn(
+                'mb-4 flex items-center gap-3 rounded-lg border border-white/10 bg-slate-800/30 p-3'
+              )}>
+                <div className={cn('w-12 h-12 rounded-xl flex items-center justify-center shrink-0', estadoLic.color)}>
+                  {estadoLic.icon}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white">{estadoLic.titulo}</p>
+                  <p className="text-xs text-slate-400">{estadoLic.desc}</p>
+                </div>
+              </div>
+
+              {!yaActivada && !esMaster && (
+                <>
+                  <label className="text-xs font-medium text-slate-400 mb-1.5 block">Código de licencia</label>
+                  <Input
+                    value={codigo}
+                    onChange={(e) => { setCodigo(formatearCodigo(e.target.value)); setMsgActivacion(null); }}
+                    placeholder="CC-XXXX-XXXX-XXXX-XXXX"
+                    className="text-center font-mono tracking-wider mb-3"
+                  />
+                  {msgActivacion && (
+                    <div className={cn(
+                      'mb-3 rounded-lg px-3 py-2 text-xs font-medium border',
+                      msgActivacion.tipo === 'ok'
+                        ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
+                        : 'bg-red-500/10 border-red-500/20 text-red-400'
+                    )}>
+                      {msgActivacion.texto}
+                    </div>
+                  )}
+                  <Button onClick={manejarActivacion} disabled={activando} className="w-full">
+                    {activando ? 'Validando…' : 'Activar licencia'}
+                  </Button>
+                </>
+              )}
+            </Card>
+          )}
+
           {/* ===== TEMA ===== */}
           {seccion === 'tema' && (
             <Card>
@@ -516,6 +679,21 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                 <ConfigRow icon={<Bot className="w-4 h-4" />} label="Mostrar Clara IA" description="Botón flotante del asistente inteligente">
                   <Toggle value={prefs.mostrarIA} onChange={() => togglePref('mostrarIA')} />
                 </ConfigRow>
+
+                {/* Modo ahorro */}
+                <ConfigRow
+                  icon={<Battery className="w-4 h-4" />}
+                  label="Modo ahorro"
+                  description={
+                    !bateria.soportado
+                      ? 'Tu navegador no expone la batería. Actívalo manualmente.'
+                      : bateria.ahorroPorBateria
+                        ? `Activado automáticamente por batería baja (${bateria.nivel}%)`
+                        : `Se activa solo al 15% de batería. Ahora: ${bateria.nivel}%${bateria.cargando ? ' ⚡' : ''}`
+                  }
+                >
+                  <Toggle value={ahorroManual || bateria.ahorroPorBateria} onChange={toggleAhorroManual} />
+                </ConfigRow>
               </div>
             </Card>
           )}
@@ -524,15 +702,31 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
           {seccion === 'general' && (
             <Card>
               <h3 className="text-sm font-semibold text-white mb-1">General</h3>
-              <p className="text-xs text-slate-500 mb-4">Moneda y formatos regionales</p>
+              <p className="text-xs text-slate-500 mb-4">Moneda, formatos regionales y notificaciones</p>
               <div className="space-y-1">
                 <ConfigRow icon={<DollarSign className="w-4 h-4" />} label="Símbolo de moneda" description="Aparecerá en todos los precios">
-                  <Input
-                    value={prefs.monedaSimbolo}
-                    onChange={(e) => actualizarPref('monedaSimbolo', e.target.value)}
-                    maxLength={4}
-                    className="w-24 text-center"
-                  />
+                  <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1 bg-slate-900 border border-white/10 rounded-lg p-0.5">
+                      {MONEDAS_RAPIDAS.map((s) => (
+                        <button
+                          key={s}
+                          onClick={() => actualizarPref('monedaSimbolo', s)}
+                          className={cn(
+                            'h-7 px-2 text-xs font-medium rounded-md transition-colors duration-150',
+                            prefs.monedaSimbolo === s ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-100'
+                          )}
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                    <Input
+                      value={prefs.monedaSimbolo}
+                      onChange={(e) => actualizarPref('monedaSimbolo', e.target.value)}
+                      maxLength={4}
+                      className="w-20 text-center"
+                    />
+                  </div>
                 </ConfigRow>
                 <ConfigRow icon={<Clock className="w-4 h-4" />} label="Formato de fecha" description="Cómo se muestran las fechas">
                   <Select
@@ -561,6 +755,25 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                 </ConfigRow>
                 <ConfigRow icon={<Database className="w-4 h-4" />} label="Recordar backup semanal" description="Avisar cada 7 días para hacer copia de seguridad">
                   <Toggle value={prefs.backupRecordatorioSemanal} onChange={() => togglePref('backupRecordatorioSemanal')} />
+                </ConfigRow>
+              </div>
+            </Card>
+          )}
+
+          {/* ===== VENTA ===== */}
+          {seccion === 'venta' && (
+            <Card>
+              <h3 className="text-sm font-semibold text-white mb-1">Experiencia de venta</h3>
+              <p className="text-xs text-slate-500 mb-4">Feedback al cobrar y escanear</p>
+              <div className="space-y-1">
+                <ConfigRow icon={<Receipt className="w-4 h-4" />} label="Ticket automático" description="Mostrar el ticket al cobrar una venta">
+                  <Toggle value={prefs.ticketAutomatico} onChange={() => togglePref('ticketAutomatico')} />
+                </ConfigRow>
+                <ConfigRow icon={<Vibrate className="w-4 h-4" />} label="Vibrar al escanear" description="Vibración al detectar un código de barras">
+                  <Toggle value={prefs.vibracionAlEscanear} onChange={() => togglePref('vibracionAlEscanear')} />
+                </ConfigRow>
+                <ConfigRow icon={<Volume2 className="w-4 h-4" />} label="Sonido al cobrar" description="Un 'ding' cuando se registra la venta">
+                  <Toggle value={prefs.sonidoAlCobrar} onChange={() => togglePref('sonidoAlCobrar')} />
                 </ConfigRow>
               </div>
             </Card>
@@ -617,33 +830,31 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                   </Select>
                 </ConfigRow>
                 {esAdminOJefe && (
-                  <>
-                    <div className="pt-3 mt-2 border-t border-white/10">
-                      <p className="text-xs font-medium text-slate-300 mb-1">PIN maestro de recuperación</p>
-                      <p className="text-xs text-slate-500 mb-2">
-                        Desbloquea cualquier cuenta. Misma longitud que el PIN normal ({prefs.pinLongitud} dígitos). Vacío para desactivar.
-                      </p>
-                      <div className="flex gap-2">
-                        <Input
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={prefs.pinLongitud}
-                          value={pinMaestroInput}
-                          onChange={(e) => setPinMaestroInput(e.target.value.replace(/\D/g, '').slice(0, prefs.pinLongitud))}
-                          placeholder={'•'.repeat(prefs.pinLongitud)}
-                          className="flex-1 text-center font-mono tracking-widest"
-                        />
-                        <Button onClick={guardarPinMaestro} size="sm">
-                          Guardar
-                        </Button>
-                      </div>
-                      {pinMaestroInput && pinMaestroInput.length !== prefs.pinLongitud && (
-                        <p className="text-xs text-amber-400 mt-1.5">
-                          ⚠️ Debe tener exactamente {prefs.pinLongitud} dígitos (o estar vacío)
-                        </p>
-                      )}
+                  <div className="pt-3 mt-2 border-t border-white/10">
+                    <p className="text-xs font-medium text-slate-300 mb-1">PIN maestro de recuperación</p>
+                    <p className="text-xs text-slate-500 mb-2">
+                      Desbloquea cualquier cuenta. Misma longitud que el PIN normal ({prefs.pinLongitud} dígitos). Vacío para desactivar.
+                    </p>
+                    <div className="flex gap-2">
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={prefs.pinLongitud}
+                        value={pinMaestroInput}
+                        onChange={(e) => setPinMaestroInput(e.target.value.replace(/\D/g, '').slice(0, prefs.pinLongitud))}
+                        placeholder={'•'.repeat(prefs.pinLongitud)}
+                        className="flex-1 text-center font-mono tracking-widest"
+                      />
+                      <Button onClick={guardarPinMaestro} size="sm">
+                        Guardar
+                      </Button>
                     </div>
-                  </>
+                    {pinMaestroInput && pinMaestroInput.length !== prefs.pinLongitud && (
+                      <p className="text-xs text-amber-400 mt-1.5">
+                        ⚠️ Debe tener exactamente {prefs.pinLongitud} dígitos (o estar vacío)
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             </Card>
@@ -678,6 +889,22 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                           placeholder="Bienvenido"
                         />
                       </div>
+                      <div>
+                        <label className="text-xs font-medium text-slate-400 mb-1.5 block">Mensaje de bienvenida</label>
+                        <Input
+                          value={prefs.kiosco.mensajeBienvenida}
+                          onChange={(e) => actualizarKiosco('mensajeBienvenida', e.target.value)}
+                          placeholder="Toca la pantalla para comenzar"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs font-medium text-slate-400 mb-1.5 block">Texto bajo el mensaje</label>
+                        <Input
+                          value={prefs.kiosco.textoToque}
+                          onChange={(e) => actualizarKiosco('textoToque', e.target.value)}
+                          placeholder="Toca para iniciar sesión"
+                        />
+                      </div>
 
                       {/* Logo */}
                       <div>
@@ -693,7 +920,7 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                             <div className="min-w-0 flex-1">
                               <p className="text-xs font-medium text-slate-200">Logo configurado</p>
                               <p className="text-xs text-slate-500">
-                                {prefs.kiosco.logoUrl.startsWith('data:') ? '📁 Imagen subida' : '🔗 URL externa'}
+                                {prefs.kiosco.logoUrl.startsWith('data:') ? 'Imagen subida desde archivo' : 'Imagen desde URL externa'}
                               </p>
                             </div>
                             <Button
@@ -957,6 +1184,31 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                 </div>
               </Card>
 
+              <Card>
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shrink-0">
+                    <RefreshCw className="w-5 h-5 text-amber-400" />
+                  </div>
+                  <div className="flex-1">
+                    <h3 className="text-sm font-semibold text-white">Restaurar preferencias</h3>
+                    <p className="text-xs text-slate-400 mt-1 mb-3">
+                      Vuelve todas las preferencias a sus valores por defecto.
+                    </p>
+                    <button
+                      onClick={resetPrefs}
+                      className={cn(
+                        'inline-flex items-center justify-center h-8 px-3 text-xs font-medium rounded-lg transition-colors',
+                        confirmarResetPrefs
+                          ? 'bg-gradient-to-r from-amber-500 to-orange-600 text-white'
+                          : 'bg-slate-800 hover:bg-slate-700 border border-white/10 text-slate-100'
+                      )}
+                    >
+                      {confirmarResetPrefs ? '⚠️ Confirmar: Restaurar todas' : 'Restaurar por defecto'}
+                    </button>
+                  </div>
+                </div>
+              </Card>
+
               <Card className="border-red-500/20">
                 <div className="flex items-start gap-3">
                   <div className="w-10 h-10 rounded-lg bg-red-500/10 border border-red-500/20 flex items-center justify-center shrink-0">
@@ -979,20 +1231,34 @@ export function Configuracion({ usuarioActual }: ConfiguracionProps) {
                 </div>
               </Card>
 
+              {esMaster && (
+                <Card className="border-violet-500/20">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-violet-500/10 border border-violet-500/20 flex items-center justify-center shrink-0">
+                      <RefreshCw className="w-5 h-5 text-violet-400" />
+                    </div>
+                    <div className="flex-1">
+                      <h3 className="text-sm font-semibold text-white">Reset total (Dev)</h3>
+                      <p className="text-xs text-slate-400 mt-1 mb-3">
+                        Borra <strong className="text-violet-200">TODO</strong>: base de datos, trial y licencia. Solo para el desarrollador.
+                      </p>
+                      <Button variant="danger" size="sm" onClick={resetTotal}>
+                        Reset total
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+              )}
+
               <Card>
-                <div className="flex items-start gap-3">
-                  <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shrink-0">
-                    <RefreshCw className="w-5 h-5 text-amber-400" />
-                  </div>
-                  <div className="flex-1">
-                    <h3 className="text-sm font-semibold text-white">Restaurar preferencias</h3>
-                    <p className="text-xs text-slate-400 mt-1 mb-3">
-                      Vuelve todas las preferencias a sus valores por defecto.
-                    </p>
-                    <Button variant="secondary" size="sm" onClick={resetPrefs}>
-                      Restaurar por defecto
-                    </Button>
-                  </div>
+                <h3 className="text-sm font-semibold text-white mb-2 flex items-center gap-2">
+                  <Info className="w-4 h-4 text-slate-400" /> Información
+                </h3>
+                <div className="space-y-1 text-xs text-slate-400">
+                  <p><strong className="text-slate-200">Versión:</strong> 1.0.0</p>
+                  <p><strong className="text-slate-200">Base de datos:</strong> IndexedDB (local)</p>
+                  <p><strong className="text-slate-200">Modo:</strong> 100% Offline</p>
+                  <p><strong className="text-slate-200">App:</strong> TodoenTalla</p>
                 </div>
               </Card>
             </div>

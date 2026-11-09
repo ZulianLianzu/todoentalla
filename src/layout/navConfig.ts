@@ -24,6 +24,7 @@ import {
   Settings,
   BookOpen,
   Database,
+  KeyRound,
 } from 'lucide-react';
 
 export interface NavItem {
@@ -89,7 +90,9 @@ export const navSections: NavSection[] = [
       { id: 'usuarios', label: 'Usuarios', icon: UserCog, roles: ['admin', 'jefe'] },
       { id: 'puntos-venta', label: 'Puntos de Venta', icon: Store, roles: ['admin', 'jefe'] },
       { id: 'seguridad', label: 'Seguridad / Logs', icon: ShieldCheck, roles: ['admin', 'jefe'] },
-      { id: 'configuracion', label: 'Configuración', icon: Settings },
+      { id: 'licencias', label: 'Licencias', icon: KeyRound, roles: ['admin'] }, // <-- NUEVO
+      { id: 'centro-migracion', label: 'Centro Migración', icon: Database, roles: ['admin'] }, // <-- NUEVO
+      { id: 'configuracion', label: 'Configuración', icon: Settings, roles: ['admin', 'jefe'] },
       { id: 'ayuda', label: 'Ayuda / Guía', icon: BookOpen },
     ],
   },

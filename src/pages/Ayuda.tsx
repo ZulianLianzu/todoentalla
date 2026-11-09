@@ -312,7 +312,7 @@ export function Ayuda() {
             size="lg"
             leftIcon={<MessageCircle className="w-5 h-5" />}
             onClick={() =>
-              window.open('https://wa.me/5355551234?text=Hola%2C%20necesito%20ayuda%20con%20TodoenTalla', '_blank')
+              window.open('https://wa.me/5355501545?text=Hola%2C%20necesito%20ayuda%20con%20TodoenTalla', '_blank')
             }
           >
             Contactar soporte

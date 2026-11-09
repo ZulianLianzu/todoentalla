@@ -1,6 +1,6 @@
 import { db } from '../db';
 import type { ProyectoMigracion, ProductoMigracion } from '../db';
-import type { JSONExportable } from '../migracion/types';
+import type { JSONExportable } from '../pages/migracion/types';
 import { parsearJSONSeguro } from './importarJSON';
 
 // ============ EXPORTAR ============

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   UserCog,
   Plus,
@@ -9,12 +9,17 @@ import {
   KeyRound,
   Percent,
   Shield,
+  AlertTriangle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { Card, Button, Badge, Input, Select, Modal, EmptyState } from '@/components/ui';
 import { PageHeader } from '@/layout/PageHeader';
-import { mockUsuarios, mockPuntosDeVenta } from '@/mockData';
-import type { Usuario, Rol } from '@/types';
+import { db } from '@/db';
+import type { Usuario, PuntoDeVenta } from '@/db';
+import { toast } from '@/utils/toast';
+import { registrarLog } from '@/utils/logger';
+
+type Rol = 'admin' | 'jefe' | 'vendedor';
 
 const rolConfig: Record<Rol, { label: string; variant: 'info' | 'warning' | 'default' }> = {
   admin: { label: 'Administrador', variant: 'info' },
@@ -26,7 +31,7 @@ interface FormState {
   nombre: string;
   pin: string;
   rol: Rol;
-  puntosDeVentaIds: string[];
+  puntosDeVentaIds: number[];
   comisionPorcentaje: string;
 }
 
@@ -38,13 +43,42 @@ const formInicial: FormState = {
   comisionPorcentaje: '0',
 };
 
-export function Usuarios() {
-  const [usuarios, setUsuarios] = useState<Usuario[]>(mockUsuarios);
+interface UsuariosProps {
+  usuarioActual: Usuario;
+}
+
+export function Usuarios({ usuarioActual }: UsuariosProps) {
+  const [usuarios, setUsuarios] = useState<Usuario[]>([]);
+  const [puntosDeVenta, setPuntosDeVenta] = useState<PuntoDeVenta[]>([]);
+  const [cargando, setCargando] = useState(true);
+
   const [modalOpen, setModalOpen] = useState(false);
-  const [editId, setEditId] = useState<string | null>(null);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [editId, setEditId] = useState<number | null>(null);
+  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [guardando, setGuardando] = useState(false);
   const [form, setForm] = useState<FormState>(formInicial);
 
+  // ===== CARGA =====
+  const recargar = async () => {
+    try {
+      const [usrs, pdvs] = await Promise.all([
+        db.usuarios.toArray(),
+        db.puntosDeVenta.toArray(),
+      ]);
+      setUsuarios(usrs.sort((a, b) => a.nombre.localeCompare(b.nombre)));
+      setPuntosDeVenta(pdvs.filter(p => p.activo));
+    } catch (e) {
+      console.error('[usuarios] Error:', e);
+      toast.error('Error al cargar usuarios');
+    }
+  };
+
+  useEffect(() => {
+    setCargando(true);
+    recargar().finally(() => setCargando(false));
+  }, []);
+
+  // ===== ACCIONES =====
   const abrirNuevo = () => {
     setEditId(null);
     setForm(formInicial);
@@ -52,18 +86,18 @@ export function Usuarios() {
   };
 
   const abrirEditar = (usuario: Usuario) => {
-    setEditId(usuario.id);
+    setEditId(usuario.id!);
     setForm({
       nombre: usuario.nombre,
       pin: usuario.pin,
       rol: usuario.rol,
-      puntosDeVentaIds: [...usuario.puntosDeVentaIds],
-      comisionPorcentaje: String(usuario.comisionPorcentaje),
+      puntosDeVentaIds: [...(usuario.puntosDeVentaIds || [])],
+      comisionPorcentaje: String(usuario.comisionPorcentaje || 0),
     });
     setModalOpen(true);
   };
 
-  const togglePdv = (pdvId: string) => {
+  const togglePdv = (pdvId: number) => {
     setForm((prev) => ({
       ...prev,
       puntosDeVentaIds: prev.puntosDeVentaIds.includes(pdvId)
@@ -72,45 +106,86 @@ export function Usuarios() {
     }));
   };
 
-  const guardar = () => {
-    if (!form.nombre.trim() || !form.pin.trim()) return;
-    if (editId) {
-      setUsuarios((prev) =>
-        prev.map((u) =>
-          u.id === editId
-            ? {
-                ...u,
-                nombre: form.nombre,
-                pin: form.pin,
-                rol: form.rol,
-                puntosDeVentaIds: form.puntosDeVentaIds,
-                comisionPorcentaje: parseFloat(form.comisionPorcentaje) || 0,
-              }
-            : u
-        )
-      );
-    } else {
-      const nuevo: Usuario = {
-        id: `u-${Date.now()}`,
-        nombre: form.nombre,
-        pin: form.pin,
+  const guardar = async () => {
+    if (!form.nombre.trim() || !form.pin.trim()) {
+      toast.warn('Nombre y PIN son obligatorios');
+      return;
+    }
+
+    setGuardando(true);
+    try {
+      const nuevoUsuario: Omit<Usuario, 'id'> = {
+        nombre: form.nombre.trim(),
+        pin: form.pin.trim(),
         rol: form.rol,
         puntosDeVentaIds: form.puntosDeVentaIds,
         comisionPorcentaje: parseFloat(form.comisionPorcentaje) || 0,
+        creadoEn: new Date(),
+        activo: true,
       };
-      setUsuarios((prev) => [...prev, nuevo]);
+
+      if (editId) {
+        await db.usuarios.update(editId, nuevoUsuario);
+        await registrarLog('usuario_editado', `Usuario editado: ${nuevoUsuario.nombre}`, {
+          usuarioId: usuarioActual.id,
+          usuarioNombre: usuarioActual.nombre,
+        });
+        toast.ok('Usuario actualizado', nuevoUsuario.nombre);
+      } else {
+        await db.usuarios.add(nuevoUsuario);
+        await registrarLog('usuario_creado', `Usuario creado: ${nuevoUsuario.nombre}`, {
+          usuarioId: usuarioActual.id,
+          usuarioNombre: usuarioActual.nombre,
+        });
+        toast.ok('Usuario creado', nuevoUsuario.nombre);
+      }
+
+      await recargar();
+      setModalOpen(false);
+    } catch (e: any) {
+      console.error('[usuarios] Error guardando:', e);
+      toast.error('Error al guardar', e?.message);
+    } finally {
+      setGuardando(false);
     }
-    setModalOpen(false);
   };
 
-  const eliminar = () => {
+  const eliminar = async () => {
     if (!deleteId) return;
-    setUsuarios((prev) => prev.filter((u) => u.id !== deleteId));
-    setDeleteId(null);
+    try {
+      const usr = usuarios.find(u => u.id === deleteId);
+      if (usr?.rol === 'admin' && usuarios.filter(u => u.rol === 'admin').length === 1) {
+        toast.error('Acción denegada', 'No puedes eliminar al único administrador');
+        setDeleteId(null);
+        return;
+      }
+
+      await db.usuarios.delete(deleteId);
+      await registrarLog('usuario_eliminado', `Usuario eliminado: ${usr?.nombre}`, {
+        usuarioId: usuarioActual.id,
+        usuarioNombre: usuarioActual.nombre,
+      });
+      toast.ok('Usuario eliminado');
+      await recargar();
+      setDeleteId(null);
+    } catch (e: any) {
+      toast.error('Error al eliminar', e?.message);
+    }
   };
 
-  const getNombrePdv = (id: string) =>
-    mockPuntosDeVenta.find((p) => p.id === id)?.nombre ?? id;
+  const getNombrePdv = (id: number) =>
+    puntosDeVenta.find((p) => p.id === id)?.nombre ?? 'PDV Desconocido';
+
+  if (cargando) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Usuarios" subtitle="Cargando…" icon={<UserCog className="w-5 h-5" />} />
+        <Card className="mt-4 flex items-center justify-center py-12">
+          <div className="w-8 h-8 animate-spin rounded-full border-2 border-blue-500/30 border-t-blue-500" />
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="animate-fade-in">
@@ -125,7 +200,6 @@ export function Usuarios() {
         }
       />
 
-      {/* Grid de usuarios */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-4">
         {usuarios.map((usuario) => {
           const rolCfg = rolConfig[usuario.rol];
@@ -134,7 +208,7 @@ export function Usuarios() {
               <div className="flex items-start justify-between mb-4">
                 <div className="flex items-center gap-3">
                   <div className="w-11 h-11 rounded-xl bg-slate-800 border border-white/10 flex items-center justify-center text-base font-semibold text-slate-300">
-                    {usuario.nombre.charAt(0)}
+                    {usuario.nombre.charAt(0).toUpperCase()}
                   </div>
                   <div>
                     <h3 className="text-base font-semibold text-white">{usuario.nombre}</h3>
@@ -150,16 +224,16 @@ export function Usuarios() {
                 <div className="flex items-center gap-2">
                   <Store className="w-4 h-4 text-slate-500 shrink-0" />
                   <span>
-                    {usuario.puntosDeVentaIds.length} PDV
-                    {usuario.puntosDeVentaIds.length !== 1 ? 's' : ''} asignado
-                    {usuario.puntosDeVentaIds.length !== 1 ? 's' : ''}
+                    {usuario.puntosDeVentaIds?.length || 0} PDV
+                    {(usuario.puntosDeVentaIds?.length || 0) !== 1 ? 's' : ''} asignado
+                    {(usuario.puntosDeVentaIds?.length || 0) !== 1 ? 's' : ''}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Percent className="w-4 h-4 text-slate-500 shrink-0" />
-                  <span>Comisión: {usuario.comisionPorcentaje}%</span>
+                  <span>Comisión: {usuario.comisionPorcentaje || 0}%</span>
                 </div>
-                {usuario.puntosDeVentaIds.length > 0 && (
+                {usuario.puntosDeVentaIds && usuario.puntosDeVentaIds.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {usuario.puntosDeVentaIds.map((pdvId) => (
                       <Badge key={pdvId} variant="default">
@@ -183,7 +257,7 @@ export function Usuarios() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => setDeleteId(usuario.id)}
+                  onClick={() => setDeleteId(usuario.id!)}
                   className="text-slate-500 hover:text-red-400"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -212,19 +286,20 @@ export function Usuarios() {
       {/* Modal crear/editar */}
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => !guardando && setModalOpen(false)}
         title={editId ? 'Editar usuario' : 'Nuevo usuario'}
         description="Configura los datos y permisos del usuario"
         size="lg"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setModalOpen(false)}>
+            <Button variant="ghost" onClick={() => setModalOpen(false)} disabled={guardando}>
               Cancelar
             </Button>
             <Button
               onClick={guardar}
-              disabled={!form.nombre.trim() || !form.pin.trim()}
-              leftIcon={<Check className="w-4 h-4" />}
+              disabled={!form.nombre.trim() || !form.pin.trim() || guardando}
+              loading={guardando}
+              leftIcon={!guardando && <Check className="w-4 h-4" />}
             >
               {editId ? 'Guardar cambios' : 'Crear usuario'}
             </Button>
@@ -247,10 +322,12 @@ export function Usuarios() {
               <label className="text-xs text-slate-400 mb-1.5 block">PIN</label>
               <Input
                 value={form.pin}
-                onChange={(e) => setForm({ ...form, pin: e.target.value })}
-                placeholder="PIN de acceso"
+                onChange={(e) => setForm({ ...form, pin: e.target.value.replace(/\D/g, '') })}
+                placeholder="PIN de acceso (4-8 dígitos)"
                 leftIcon={<KeyRound className="w-4 h-4" />}
                 maxLength={8}
+                type="text"
+                inputMode="numeric"
               />
             </div>
           </div>
@@ -274,9 +351,7 @@ export function Usuarios() {
               <Input
                 type="number"
                 value={form.comisionPorcentaje}
-                onChange={(e) =>
-                  setForm({ ...form, comisionPorcentaje: e.target.value })
-                }
+                onChange={(e) => setForm({ ...form, comisionPorcentaje: e.target.value })}
                 placeholder="0"
                 leftIcon={<Percent className="w-4 h-4" />}
               />
@@ -288,14 +363,14 @@ export function Usuarios() {
             <label className="text-xs text-slate-400 mb-1.5 block">
               Puntos de venta asignados
             </label>
-            <div className="space-y-2">
-              {mockPuntosDeVenta.map((pdv) => {
-                const checked = form.puntosDeVentaIds.includes(pdv.id);
+            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+              {puntosDeVenta.map((pdv) => {
+                const checked = form.puntosDeVentaIds.includes(pdv.id!);
                 return (
                   <button
                     key={pdv.id}
                     type="button"
-                    onClick={() => togglePdv(pdv.id)}
+                    onClick={() => togglePdv(pdv.id!)}
                     className={cn(
                       'w-full flex items-center gap-3 py-2.5 px-3 rounded-lg border transition-colors duration-150 text-left',
                       checked
@@ -306,25 +381,15 @@ export function Usuarios() {
                     <div
                       className={cn(
                         'w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors duration-150',
-                        checked
-                          ? 'bg-blue-600 border-blue-600'
-                          : 'border-white/20'
+                        checked ? 'bg-blue-600 border-blue-600' : 'border-white/20'
                       )}
                     >
                       {checked && <Check className="w-3.5 h-3.5 text-white" />}
                     </div>
                     <Store className="w-4 h-4 text-slate-500 shrink-0" />
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-slate-100 truncate">
-                        {pdv.nombre}
-                      </p>
-                      <p className="text-xs text-slate-500 truncate">{pdv.direccion}</p>
+                      <p className="text-sm font-medium text-slate-100 truncate">{pdv.nombre}</p>
                     </div>
-                    {pdv.activo ? (
-                      <Badge variant="success">Activo</Badge>
-                    ) : (
-                      <Badge variant="danger">Inactivo</Badge>
-                    )}
                   </button>
                 );
               })}
@@ -338,23 +403,20 @@ export function Usuarios() {
         open={deleteId !== null}
         onClose={() => setDeleteId(null)}
         title="Eliminar usuario"
-        description="Esta acción no se puede deshacer"
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleteId(null)}>
-              Cancelar
-            </Button>
-            <Button variant="danger" onClick={eliminar} leftIcon={<Trash2 className="w-4 h-4" />}>
-              Eliminar
-            </Button>
+            <Button variant="ghost" onClick={() => setDeleteId(null)}>Cancelar</Button>
+            <Button variant="danger" onClick={eliminar} leftIcon={<Trash2 className="w-4 h-4" />}>Eliminar</Button>
           </>
         }
       >
-        <p className="text-sm text-slate-400">
-          ¿Seguro que deseas eliminar este usuario? El usuario perderá acceso al sistema y
-          todas sus asignaciones serán removidas.
-        </p>
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
+          <p className="text-sm text-slate-400">
+            ¿Seguro que deseas eliminar este usuario? El usuario perderá acceso al sistema inmediatamente.
+          </p>
+        </div>
       </Modal>
     </div>
   );

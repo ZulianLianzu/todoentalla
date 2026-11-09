@@ -67,11 +67,7 @@ export async function obtenerFechaInstalacion(): Promise<Date> {
     return ahora;
 }
 
-export async function diasRestantesPrueba(): Promise<number> {
-    const fecha = await obtenerFechaInstalacion();
-    const dias = Math.floor((Date.now() - fecha.getTime()) / 86_400_000);
-    return Math.max(0, DIAS_PRUEBA - dias);
-}
+
 
 // ---------- Licencia activada ----------
 
@@ -141,20 +137,64 @@ export async function activarLicencia(codigo: string): Promise<{ ok: boolean; er
     return { ok: true };
 }
 
+// ─────────────────────────────────────────────
+// REEMPLAZA esta función por la versión read-only
+// ─────────────────────────────────────────────
 export async function obtenerInfoLicencia(): Promise<{
     activa: boolean;
     esMaster: boolean;
     codigo: string | null;
     fechaActivacion: string | null;
     diasRestantes: number;
+    trialIniciado: boolean;   // NUEVO
+    trialVencido: boolean;    // NUEVO
 }> {
     const lic = await leerLicencia();
-    const dias = await diasRestantesPrueba();
+    const trialReg = await leerTrial();  // ← NO crea, solo lee
+
+    let dias: number;
+    if (trialReg) {
+        const fecha = new Date(trialReg.fecha);
+        const usados = isNaN(fecha.getTime())
+            ? DIAS_PRUEBA + 1   // registro corrupto → tratamos como vencido
+            : Math.floor((Date.now() - fecha.getTime()) / 86_400_000);
+        dias = Math.max(0, DIAS_PRUEBA - usados);
+    } else {
+        dias = DIAS_PRUEBA;     // no iniciado → potencial de 15
+    }
+
     return {
         activa: lic !== null,
         esMaster: lic?.esMaster ?? false,
         codigo: lic?.codigo ?? null,
         fechaActivacion: lic?.fechaActivacion ?? null,
         diasRestantes: dias,
+        trialIniciado: trialReg !== null,
+        trialVencido: trialReg !== null && dias === 0,
     };
+}
+
+// ─────────────────────────────────────────────
+// AÑADE esta función nueva
+// ─────────────────────────────────────────────
+export async function iniciarTrial(): Promise<void> {
+    const reg = await leerTrial();
+    if (reg) return;   // ya iniciado, no hacer nada
+    const ahora = new Date();
+    await escribirTrial({
+        fecha: ahora.toISOString(),
+        firma: firmaTrial(ahora.toISOString()),
+    });
+}
+
+// ─────────────────────────────────────────────
+// REEMPLAZA diasRestantesPrueba por versión read-only
+// ─────────────────────────────────────────────
+export async function diasRestantesPrueba(): Promise<number> {
+    const reg = await leerTrial();
+    if (!reg) return DIAS_PRUEBA;    // no iniciado
+    const fecha = new Date(reg.fecha);
+    if (isNaN(fecha.getTime())) return 0;
+    const usados = Math.floor((Date.now() - fecha.getTime()) / 86_400_000);
+    return Math.max(0, DIAS_PRUEBA - usados);
 }
