@@ -40,19 +40,19 @@ export function Modal({
   if (!open) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4">
       <div
         className="absolute inset-0 bg-black/60 animate-fade-in"
         onClick={onClose}
       />
       <div
         className={cn(
-          'relative w-full bg-slate-900 border border-white/10 rounded-xl shadow-sm animate-slide-up',
+          'relative flex max-h-[calc(100dvh-2rem)] w-full flex-col overflow-hidden bg-slate-900 border border-white/10 rounded-xl shadow-sm animate-slide-up',
           sizeMap[size]
         )}
       >
         {(title || description) && (
-          <div className="flex items-start justify-between p-4 md:p-6 border-b border-white/10">
+          <div className="flex shrink-0 items-start justify-between p-4 md:p-6 border-b border-white/10">
             <div>
               {title && (
                 <h2 className="text-lg font-semibold text-white">{title}</h2>
@@ -69,9 +69,9 @@ export function Modal({
             </button>
           </div>
         )}
-        <div className="p-4 md:p-6">{children}</div>
+        <div className="flex-1 overflow-y-auto p-4 md:p-6">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-3 p-4 md:p-6 border-t border-white/10">
+          <div className="flex shrink-0 items-center justify-end gap-3 p-4 md:p-6 border-t border-white/10">
             {footer}
           </div>
         )}
