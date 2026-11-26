@@ -3,7 +3,7 @@ import { Construction } from 'lucide-react';
 
 // Providers y contexto
 import { ThemeProvider } from './ThemeContext';
-import { PuntoDeVentaProvider } from './contexts/PuntoDeVentaContext';
+import { PuntoDeVentaProvider, usePDV } from './contexts/PuntoDeVentaContext';
 
 // Layout
 import { AppShell } from './layout/AppShell';
@@ -35,8 +35,8 @@ import { Comisiones } from './pages/Comisiones';
 import { Usuarios } from './pages/Usuarios';
 import { Seguridad } from './pages/Seguridad';
 import { Ayuda } from './pages/Ayuda';
-import SistemaLicencia from './pages/SistemaLicencia'; // <-- Ahora sí existe
-import CentroMigracion from './pages/migracion/CentroMigracion'; // <-- Ahora sí existe
+import SistemaLicencia from './pages/SistemaLicencia';
+import CentroMigracion from './pages/migracion/CentroMigracion';
 
 // Heredados
 import WelcomeScreen from './pages/WelcomeScreen';
@@ -55,7 +55,6 @@ import { modoAhorro } from './utils/modoAhorro';
 import { db } from './db';
 import type { Usuario } from './db';
 import {
-  esPrimeraInstalacion,
   obtenerFechaInstalacion,
   obtenerInfoLicencia,
 } from './utils/trialUtils';
@@ -69,6 +68,10 @@ import {
 
 type EstadoApp = 'cargando' | 'bienvenida' | 'activar' | 'login' | 'bloqueado' | 'app';
 
+// Claves de localStorage
+const KEY_BIENVENIDA = 'cc.bienvenida.vista';
+const KEY_SIDEBAR_COLLAPSED = 'cc.sidebar.collapsed';
+
 function App() {
   const [estado, setEstado] = useState<EstadoApp>('cargando');
   const [usuarioActual, setUsuarioActual] = useState<Usuario | null>(null);
@@ -81,6 +84,15 @@ function App() {
   const [prefs, setPrefs] = useState<Preferencias>(PREFERENCIAS_DEFAULT);
   const [mostrarLoginKiosco, setMostrarLoginKiosco] = useState(false);
   const [iaAbierta, setIaAbierta] = useState(false);
+
+  // Sidebar colapsable (persiste en localStorage)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(KEY_SIDEBAR_COLLAPSED) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // 🔋 Modo ahorro
   const bateria = useBateria();
@@ -99,7 +111,7 @@ function App() {
     (async () => {
       // 1) Seed inicial
       try {
-        let pdvs = await db.puntosDeVenta.toArray();
+        const pdvs = await db.puntosDeVenta.toArray();
         let pdvId: number;
         if (pdvs.length === 0) {
           pdvId = await db.puntosDeVenta.add({
@@ -137,17 +149,19 @@ function App() {
         console.error('[seed] Error:', e);
       }
 
-      // 2) Arranque normal
+      // 2) Preferencias
       const p = await cargarPreferencias();
       setPrefs(p);
       aplicarPreferenciasVisuales(p);
 
-      const esPrimera = await esPrimeraInstalacion();
-      if (esPrimera) {
+      // 3) ¿Ya vio la bienvenida? — flag en localStorage es la fuente de verdad
+      const yaVioBienvenida = localStorage.getItem(KEY_BIENVENIDA) === '1';
+      if (!yaVioBienvenida) {
         setEstado('bienvenida');
         return;
       }
 
+      // 4) Verificar licencia
       const info = await obtenerInfoLicencia();
       setEsMaster(info.esMaster);
       setLicenciaActiva(info.activa);
@@ -157,9 +171,18 @@ function App() {
         setEstado('login');
         return;
       }
-      setEstado(info.activa || info.diasRestantes > 0 ? 'login' : 'bloqueado');
+      setEstado(info.diasRestantes > 0 ? 'login' : 'bloqueado');
     })();
   }, []);
+
+  // ===== PERSISTIR ESTADO DEL SIDEBAR =====
+  useEffect(() => {
+    try {
+      localStorage.setItem(KEY_SIDEBAR_COLLAPSED, sidebarCollapsed ? '1' : '0');
+    } catch {
+      /* noop */
+    }
+  }, [sidebarCollapsed]);
 
   // ===== APLICAR PREFERENCIAS VISUALES =====
   useEffect(() => {
@@ -251,12 +274,14 @@ function App() {
   };
 
   const comenzarPrueba = async () => {
+    localStorage.setItem(KEY_BIENVENIDA, '1');
     await obtenerFechaInstalacion();
     await refrescarInfoLicencia();
     setEstado('login');
   };
 
   const irAActivar = () => {
+    localStorage.setItem(KEY_BIENVENIDA, '1');
     setEstado('activar');
   };
 
@@ -348,7 +373,7 @@ function App() {
     );
   }
 
-  // ===== ROUTING DE PANTALLAS (DENTRO DEL APP SHELL) =====
+  // ===== ROUTING DE PANTALLAS =====
   const renderPage = () => {
     if (activePage === 'dashboard') return <Dashboard />;
     if (activePage === 'nueva-venta') return <NuevaVenta usuarioActual={usuarioActual} />;
@@ -374,7 +399,6 @@ function App() {
     if (activePage === 'seguridad') return <Seguridad />;
     if (activePage === 'ayuda') return <Ayuda />;
 
-    // Rutas de Administrador
     if (activePage === 'licencias') {
       return (
         <SistemaLicencia
@@ -395,7 +419,6 @@ function App() {
       );
     }
 
-    // Placeholder
     return (
       <div className="animate-fade-in">
         <PageHeader
@@ -425,16 +448,16 @@ function App() {
       <PuntoDeVentaProvider usuarioActual={usuarioActual}>
         <AppShell
           sidebar={
-            <Sidebar
+            <SidebarConPDV
               activeId={activePage}
               onNavigate={cambiarVista}
-              userRol={usuarioActual.rol}
-              userName={usuarioActual.nombre}
-              pdvNombre="Principal"
+              usuarioActual={usuarioActual}
               onLogout={cerrarSesion}
+              collapsed={sidebarCollapsed}
+              onCollapsedChange={setSidebarCollapsed}
             />
           }
-          sidebarWidth="w-64"
+          sidebarWidth={sidebarCollapsed ? 'w-16' : 'w-64'}
         >
           {renderPage()}
         </AppShell>
@@ -486,6 +509,41 @@ function App() {
         )}
       </PuntoDeVentaProvider>
     </ThemeProvider>
+  );
+}
+
+// Wrapper para que el Sidebar reciba el nombre del PDV activo real
+// y las props de colapso controladas desde App
+function SidebarConPDV({
+  activeId,
+  onNavigate,
+  usuarioActual,
+  onLogout,
+  collapsed,
+  onCollapsedChange,
+}: {
+  activeId: string;
+  onNavigate: (id: string) => void;
+  usuarioActual: Usuario;
+  onLogout: () => void;
+  collapsed: boolean;
+  onCollapsedChange: (v: boolean) => void;
+}) {
+  const { pdvActivo, modoTodos } = usePDV();
+  const pdvNombre = modoTodos
+    ? 'Todos los PDV'
+    : pdvActivo?.nombre ?? 'Sin PDV';
+  return (
+    <Sidebar
+      activeId={activeId}
+      onNavigate={onNavigate}
+      userRol={usuarioActual.rol}
+      userName={usuarioActual.nombre}
+      pdvNombre={pdvNombre}
+      onLogout={onLogout}
+      collapsed={collapsed}
+      onCollapsedChange={onCollapsedChange}
+    />
   );
 }
 

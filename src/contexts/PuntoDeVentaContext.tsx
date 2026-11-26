@@ -80,12 +80,9 @@ export function PuntoDeVentaProvider({ children, usuarioActual }: ProviderProps)
                     setPdvActivo(null);
                     setModoTodos(false);
                 }
-            } else if (puedeVerTodos) {
-                // Por defecto, los jefes ven "Todos"
-                setModoTodos(true);
-                setPdvActivo(null);
             } else if (lista.length >= 1) {
-                // Vendedor: usar el primero disponible por defecto
+                // FIX: default al primer PDV para todos los roles (incluye admin/jefe).
+                // El modo "Todos" se activa explícitamente desde el sidebar.
                 setPdvActivo(lista[0]);
                 setModoTodos(false);
             } else {

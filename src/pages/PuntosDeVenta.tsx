@@ -109,11 +109,18 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
         });
         toast.ok('PDV actualizado', data.nombre);
       } else {
-        await db.puntosDeVenta.add({
+        const nuevoId = await db.puntosDeVenta.add({
           ...data,
           icono: '🏪',
           creadoEn: new Date(),
         });
+        // FIX: auto-asignar el nuevo PDV al usuario que lo crea
+        const idsActuales = usuarioActual.puntosDeVentaIds || [];
+        if (usuarioActual.id && !idsActuales.includes(nuevoId)) {
+          await db.usuarios.update(usuarioActual.id, {
+            puntosDeVentaIds: [...idsActuales, nuevoId],
+          });
+        }
         await registrarLog('pdv_creado', `PDV creado: ${data.nombre}`, {
           usuarioId: usuarioActual.id,
           usuarioNombre: usuarioActual.nombre,
@@ -136,7 +143,6 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
       const pdv = puntos.find(p => p.id === deleteId);
       if (!pdv) return;
 
-      // Bloquear si tiene ventas asociadas
       const ventas = await db.ventas.where('puntoDeVentaId').equals(deleteId).count();
       if (ventas > 0) {
         toast.error('No se puede eliminar', `Este PDV tiene ${ventas} ventas registradas.`);
@@ -184,7 +190,6 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
     );
   }
 
-  // ===== VISTA CONSOLIDADA =====
   if (vistaConsolidada) {
     const totalProductos = puntos.reduce((s, p) => s + getProductosCount(p.id!), 0);
     const totalCategorias = puntos.reduce((s, p) => s + getCategoriasCount(p.id!), 0);
@@ -280,7 +285,6 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
     );
   }
 
-  // ===== VISTA INDIVIDUAL =====
   return (
     <div className="animate-fade-in">
       <PageHeader
@@ -390,7 +394,6 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
         </Card>
       )}
 
-      {/* Modal crear/editar */}
       <Modal
         open={modalOpen}
         onClose={() => !guardando && setModalOpen(false)}
@@ -468,7 +471,6 @@ export function PuntosDeVenta({ usuarioActual }: PuntosDeVentaProps) {
         </div>
       </Modal>
 
-      {/* Modal eliminar */}
       <Modal
         open={deleteId !== null}
         onClose={() => setDeleteId(null)}
