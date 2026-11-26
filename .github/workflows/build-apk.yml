@@ -25,12 +25,12 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Licencias y paquetes SDK
+      - name: Licencias y paquetes SDK (SDK preinstalado del runner)
         run: |
-          yes | sdkmanager --licenses
+          echo "ANDROID_HOME: $ANDROID_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager --version
+          yes | sdkmanager --licenses > /dev/null
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Cache de Gradle
